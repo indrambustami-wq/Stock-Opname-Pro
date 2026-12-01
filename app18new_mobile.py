@@ -449,7 +449,6 @@ LOCATION_INITIALS = {
     "HWRB050": "HPF",
     "HWRB051": "HLKC",
     "HWRB052": "HLCT",
-    "HWRB053": "HLSY",
     "HWRC001": "LMP",
     "HWRC002": "BJM",
     "HWRC003": "BJQ",
@@ -7243,13 +7242,15 @@ def _render_change_password_self():
 #   - 2 kolom  : Barcode + QTY, atau Barcode + KOLI/KET (teks
 #                di kolom 2 menjadi KET untuk baris-baris di
 #                bawahnya)
-#   - tanpa judul, SEMUA kolom berisi barcode (tanpa QTY/KET):
-#     setiap sel barcode dihitung 1, KET = nama sheet
 #   - berpasangan multi-kolom: baris 1 berisi nama lokasi,
 #     mis. WALL 1 | QTY | WALL 2 | QTY
 #   - sheet TANPA judul (baris 1 langsung barcode) dikenali dari
 #     bentuk sel baris 1 yang sama dengan isi kolomnya, sehingga
 #     barcode pertama tidak salah dianggap nama lokasi.
+#   - daftar barcode menyamping: beberapa kolom berisi barcode semua
+#     (tanpa kolom QTY). Setiap sel = 1 barcode, KET = nama sheet
+#     (atau judul kolom kalau ada). Dikenali kalau kolom 1 dan 2
+#     sama-sama berisi barcode dengan bentuk yang sama.
 # ============================================================
 
 CONSOL_SKIP_SHEET = re.compile(
@@ -7272,7 +7273,7 @@ CONSOL_PREVIEW_ROWS = 500
 # tidak lebih dari batas ini; file yang lebih besar disalin nilainya saja
 # (supaya tetap cepat dan hemat memori).
 CONSOL_FORMAT_COPY_MAX_CELLS = 400_000
-CONSOL_REKAP_HEADER = ["BARCODE", "COUNT", "KET", "SHEET", "FILE"]
+CONSOL_REKAP_HEADER = ["BARCODE", "QTY", "RAK / KET", "SHEET", "FILE"]
 CONSOL_EXCEL_NAME = "HASIL_REKAP_GABUNGAN_SO.xlsx"
 CONSOL_CSV_NAME = "REKAP_SHEET_GABUNGAN.csv"
 
@@ -7397,6 +7398,31 @@ def consol_shape(text):
     return "".join(shape)
 
 
+def consol_shape_compress(shape):
+    """Ringkas pengulangan: a99999999999 -> a9."""
+
+    return re.sub(r"(.)\1+", r"\1", shape)
+
+
+def consol_shapes_alike(first, second):
+    """
+    Dua bentuk dianggap sama kalau persis sama, atau (untuk kode
+    panjang seperti barcode) pola huruf/angkanya sama dan panjangnya
+    selisih paling banyak 3 karakter.
+    """
+
+    if first == second:
+        return True
+
+    if len(first) < 6 or len(second) < 6:
+        return False
+
+    return (
+        abs(len(first) - len(second)) <= 3
+        and consol_shape_compress(first) == consol_shape_compress(second)
+    )
+
+
 def consol_first_row_is_data(rows, sample_size=200):
     """
     True kalau baris pertama sebenarnya DATA (bukan judul/header).
@@ -7433,7 +7459,11 @@ def consol_first_row_is_data(rows, sample_size=200):
 
         shape = consol_shape(header)
 
-        same = sum(1 for text in below if consol_shape(text) == shape)
+        same = sum(
+            1
+            for text in below
+            if consol_shapes_alike(consol_shape(text), shape)
+        )
 
         if same * 2 >= len(below):
             return True
@@ -7441,75 +7471,81 @@ def consol_first_row_is_data(rows, sample_size=200):
     return False
 
 
-def consol_code_shape(text):
-    """Bentuk ringkas: huruf -> a, angka berurutan -> 9 (h000123 -> a9)."""
-
-    shape = consol_shape(text)
-
-    return re.sub(r"9+", "9", re.sub(r"a+", "a", shape))
-
-
-def consol_barcode_columns(rows, sample_size=200):
+def consol_detect_barcode_grid(rows, sample_size=500):
     """
-    Deteksi sheet tanpa judul yang SEMUA kolomnya berisi barcode
-    (tanpa kolom QTY/KET). Return daftar indeks kolom barcode kalau
-    ada >= 2 kolom berbentuk barcode seperti kolom pertama, jika
-    tidak return [].
+    Deteksi sheet yang beberapa kolomnya berisi barcode semua
+    (barcode diinput menyamping, tanpa kolom QTY).
 
-    Kolom QTY (angka murni) atau KET/KOLI (mis. "KOLI 1") bentuknya
-    beda dengan barcode, jadi tidak ikut dihitung.
+    Syarat: kolom 1 dan kolom 2 sama-sama berisi barcode dengan
+    bentuk yang sama (mis. h00000094351). Kolom QTY (angka pendek)
+    atau KET / KOLI (teks seperti "KOLI 1") bentuknya beda, jadi
+    format 2 kolom biasa tidak terpengaruh.
+
+    Return: (daftar_kolom_barcode, ada_header). Daftar kosong kalau
+    bukan format ini.
     """
 
-    if not rows:
-        return []
+    if len(rows) < 2:
+        return [], False
 
-    width = max(len(r) for r in rows)
+    width = len(rows[0])
 
-    def column_texts(col):
-        out = []
+    if width < 2:
+        return [], False
 
-        for row in rows[:sample_size]:
-            if col < len(row):
-                t = consol_cell_text(row[col]).strip()
+    has_header = not consol_first_row_is_data(rows)
 
-                if t != "":
-                    out.append(t)
+    body = rows[1:] if has_header else rows
 
-        return out
+    profiles = []
 
-    base = column_texts(0)
+    for col in range(width):
+        counts = {}
 
-    if not base:
-        return []
+        total = 0
 
-    counts = {}
+        for row in body[:sample_size]:
+            if col >= len(row):
+                continue
 
-    for t in base:
-        k = consol_code_shape(t)
-        counts[k] = counts.get(k, 0) + 1
+            text = consol_cell_text(row[col]).strip()
 
-    base_shape = max(counts, key=counts.get)
+            if text == "":
+                continue
 
-    # kolom pertama harus benar-benar barcode (huruf+angka)
-    if base_shape != "a9" or counts[base_shape] * 2 < len(base):
-        return []
+            shape = consol_shape(text)
 
-    cols = [0]
+            counts[shape] = counts.get(shape, 0) + 1
 
-    for col in range(1, width):
-        texts = column_texts(col)
+            total += 1
 
-        if not texts:
+        if not total:
+            profiles.append(None)
             continue
 
-        same = sum(
-            1 for t in texts if consol_code_shape(t) == base_shape
-        )
+        shape, count = max(counts.items(), key=lambda item: item[1])
 
-        if same * 2 >= len(texts):
-            cols.append(col)
+        # bentuk barcode: cukup panjang & dominan di kolomnya
+        if len(shape) >= 6 and count * 2 >= total:
+            profiles.append(shape)
+        else:
+            profiles.append(None)
 
-    return cols if len(cols) >= 2 else []
+    if profiles[0] is None or profiles[1] is None:
+        return [], has_header
+
+    reference = profiles[0]
+
+    if not consol_shapes_alike(reference, profiles[1]):
+        return [], has_header
+
+    columns = [
+        col
+        for col, shape in enumerate(profiles)
+        if shape is not None and consol_shapes_alike(reference, shape)
+    ]
+
+    return columns, has_header
 
 
 def consol_extract_sheet(
@@ -7554,6 +7590,42 @@ def consol_extract_sheet(
 
     has_data = False
 
+    grid_columns, grid_has_header = consol_detect_barcode_grid(rows)
+
+    if grid_columns:
+        # Daftar barcode menyamping: setiap sel di kolom barcode =
+        # 1 barcode. Urutan: kolom kiri ke kanan, tiap kolom dari atas
+        # ke bawah. KET = judul kolom (kalau ada), selain itu nama sheet.
+        start = 1 if grid_has_header else 0
+
+        for c in grid_columns:
+            title = headers[c] if grid_has_header else ""
+
+            ket = (
+                title
+                if title and not CONSOL_SKIP_WORDS_SINGLE.match(title)
+                else sheet_name
+            )
+
+            for r in range(start, len(rows)):
+                barcode = text(rows[r], c)
+
+                if not barcode or CONSOL_SKIP_WORDS_SINGLE.match(
+                    barcode
+                ):
+                    continue
+
+                has_data = True
+
+                if empty_qty <= 0:
+                    continue
+
+                records.append(
+                    (barcode, empty_qty, ket, sheet_name, file_label)
+                )
+
+        return records, has_data
+
     if is_multi_pair:
         # Layout berpasangan: WALL 1 | QTY | WALL 2 | QTY ...
         c = 0
@@ -7597,33 +7669,6 @@ def consol_extract_sheet(
                 )
 
             c += 2  # lewati kolom QTY pasangannya
-
-    elif (
-        consol_first_row_is_data(rows)
-        and len(consol_barcode_columns(rows)) >= 2
-    ):
-        # Sheet tanpa judul, semua kolom berisi barcode
-        # (tanpa QTY/KET): tiap sel barcode = 1 record, QTY 1,
-        # KET = nama sheet.
-        barcode_cols = consol_barcode_columns(rows)
-
-        for row in rows:
-            for col in barcode_cols:
-                barcode = text(row, col)
-
-                if not barcode or CONSOL_SKIP_WORDS_SINGLE.match(
-                    barcode
-                ):
-                    continue
-
-                has_data = True
-
-                if empty_qty <= 0:
-                    continue
-
-                records.append(
-                    (barcode, 1, sheet_name, sheet_name, file_label)
-                )
 
     else:
         # Format 1 kolom atau 2 kolom
@@ -7886,8 +7931,13 @@ def consol_process_files(
             records.extend(sheet_records)
 
             for record in sheet_records:
-                pivot[record[0]] = (
-                    pivot.get(record[0], 0) + record[1]
+                # Barcode di PIVOT disamakan jadi HURUF BESAR supaya
+                # h00000097875 dan H00000097875 dihitung satu baris.
+                # (REKAP SHEET tetap menyimpan barcode apa adanya.)
+                pivot_key = str(record[0]).strip().upper()
+
+                pivot[pivot_key] = (
+                    pivot.get(pivot_key, 0) + record[1]
                 )
 
             if has_data:
@@ -7902,6 +7952,179 @@ def consol_process_files(
         "originals": originals,
         "sources": sources,
     }
+
+
+CONSOL_PIVOT_HEADER_FILL = "305496"
+CONSOL_PIVOT_GROUP_FILL = "8EAADB"
+
+
+def consol_write_rekap_pivots(sheet, records, start_col=7):
+    """
+    Tulis dua tabel bergaya pivot di REKAP SHEET, mulai kolom G:
+
+      1. FILE | Sum of QTY                       (+ Grand Total)
+      2. SHEET | RAK / KET | Sum of QTY         (subtotal per SHEET
+         + Grand Total)
+
+    Nilainya angka hasil hitung (bukan Pivot Table asli Excel),
+    sama seperti sheet PIVOT. Pencocokan nama tidak membedakan
+    huruf besar/kecil, seperti Pivot Table Excel.
+    """
+
+    def fold(text):
+        return str(text).strip().casefold()
+
+    file_totals = {}
+    file_names = {}
+    group_totals = {}
+    group_names = {}
+    ket_names = {}
+
+    for _barcode, qty, ket, sheet_name, file_label in records:
+        f_key = fold(file_label)
+        file_names.setdefault(f_key, str(file_label).strip())
+        file_totals[f_key] = file_totals.get(f_key, 0) + qty
+
+        s_key = fold(sheet_name)
+        group_names.setdefault(s_key, str(sheet_name).strip())
+
+        k_key = (s_key, fold(ket))
+        ket_names.setdefault(k_key, str(ket).strip())
+
+        bucket = group_totals.setdefault(s_key, {})
+        bucket[k_key] = bucket.get(k_key, 0) + qty
+
+    if not file_totals:
+        return
+
+    white_bold = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill("solid", fgColor=CONSOL_PIVOT_HEADER_FILL)
+    group_fill = PatternFill("solid", fgColor=CONSOL_PIVOT_GROUP_FILL)
+    thin = Side(style="thin", color="A6A6A6")
+    thin_black = Side(style="thin", color="000000")
+    cell_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    total_border = Border(top=thin_black, bottom=thin_black)
+
+    col_g, col_h, col_i = start_col, start_col + 1, start_col + 2
+
+    def put(row, col, value, **style):
+        cell = sheet.cell(
+            row=row, column=col, value=consol_clean_cell(value)
+        )
+
+        if style.get("font"):
+            cell.font = style["font"]
+
+        if style.get("fill"):
+            cell.fill = style["fill"]
+
+        cell.border = style.get("border", cell_border)
+
+        return cell
+
+    # ---------- Pivot 1: FILE | Sum of QTY ----------
+
+    row = 1
+
+    put(row, col_g, "FILE", font=white_bold, fill=header_fill)
+    put(row, col_h, "Sum of QTY", font=white_bold, fill=header_fill)
+
+    for f_key in sorted(
+        file_totals, key=lambda k: consol_natural_key(file_names[k])
+    ):
+        row += 1
+        put(row, col_g, file_names[f_key])
+        put(row, col_h, consol_number(file_totals[f_key]))
+
+    row += 1
+
+    put(row, col_g, "Grand Total", font=Font(bold=True),
+        border=total_border)
+    put(
+        row,
+        col_h,
+        consol_number(sum(file_totals.values())),
+        font=Font(bold=True),
+        border=total_border,
+    )
+
+    # ---------- Pivot 2: SHEET | RAK / KET | Sum of QTY ----------
+
+    row += 2
+
+    put(row, col_g, "SHEET", font=white_bold, fill=header_fill)
+    put(row, col_h, "RAK / KET", font=white_bold, fill=header_fill)
+    put(row, col_i, "Sum of QTY", font=white_bold, fill=header_fill)
+
+    grand = 0
+
+    for s_key in sorted(
+        group_totals, key=lambda k: consol_natural_key(group_names[k])
+    ):
+        bucket = group_totals[s_key]
+
+        first = True
+
+        for k_key in sorted(
+            bucket, key=lambda k: consol_natural_key(ket_names[k])
+        ):
+            row += 1
+
+            put(
+                row,
+                col_g,
+                group_names[s_key] if first else None,
+                fill=group_fill,
+                font=white_bold,
+                border=Border(left=thin, right=thin),
+            )
+
+            put(row, col_h, ket_names[k_key])
+            put(row, col_i, consol_number(bucket[k_key]))
+
+            first = False
+
+        group_sum = sum(bucket.values())
+
+        grand += group_sum
+
+        row += 1
+
+        for col in (col_g, col_h, col_i):
+            put(row, col, None, font=white_bold, fill=group_fill)
+
+        sheet.cell(row=row, column=col_g).value = (
+            f"{consol_clean_cell(group_names[s_key])} Total"
+        )
+        sheet.cell(row=row, column=col_i).value = consol_number(group_sum)
+
+    row += 1
+
+    for col in (col_g, col_h, col_i):
+        put(row, col, None, font=Font(bold=True), border=total_border)
+
+    sheet.cell(row=row, column=col_g).value = "Grand Total"
+    sheet.cell(row=row, column=col_i).value = consol_number(grand)
+
+    # Lebar kolom
+    longest_g = max(
+        [len("Grand Total"), len("SHEET")]
+        + [len(n) for n in file_names.values()]
+        + [len(n) + 6 for n in group_names.values()]
+    )
+
+    longest_h = max(
+        [len("Sum of QTY"), len("RAK / KET")]
+        + [len(n) for n in ket_names.values()]
+    )
+
+    sheet.column_dimensions[get_column_letter(col_g)].width = (
+        min(max(longest_g + 3, 14), 60)
+    )
+    sheet.column_dimensions[get_column_letter(col_h)].width = (
+        min(max(longest_h + 3, 14), 40)
+    )
+    sheet.column_dimensions[get_column_letter(col_i)].width = 14
 
 
 def consol_build_excel(
@@ -7924,7 +8147,7 @@ def consol_build_excel(
     if make_pivot:
         sheet = workbook.create_sheet("PIVOT")
 
-        sheet.append(["Row Labels", "Sum of COUNT"])
+        sheet.append(["Row Labels", "Sum of QTY"])
 
         for barcode, total in pivot_items:
             sheet.append(
@@ -7964,6 +8187,9 @@ def consol_build_excel(
 
     for letter, width in zip("ABCDE", (24, 10, 18, 18, 26)):
         sheet.column_dimensions[letter].width = width
+
+    if make_pivot:
+        consol_write_rekap_pivots(sheet, records)
 
     source_books = {}
 
@@ -8098,14 +8324,14 @@ def consol_run(
                 (b, consol_number(t))
                 for b, t in pivot_items[:CONSOL_PREVIEW_ROWS]
             ],
-            columns=["Row Labels (BARCODE)", "Sum of COUNT"],
+            columns=["Row Labels (BARCODE)", "Sum of QTY"],
         ),
         "rekap_preview": pd.DataFrame(
             [
                 (b, consol_number(q), k, s, f)
                 for b, q, k, s, f in records[:CONSOL_PREVIEW_ROWS]
             ],
-            columns=["BARCODE", "COUNT", "KET", "SHEET", "NAMA FILE"],
+            columns=["BARCODE", "QTY", "RAK / KET", "SHEET", "FILE"],
         ),
         "excel": None,
         "csv": None,
@@ -8281,7 +8507,7 @@ def render_consolidator_page():
     )
 
     col_qty.metric(
-        "Total COUNT / QTY", consol_format_number(result["qty"])
+        "Total QTY", consol_format_number(result["qty"])
     )
 
     col_unique.metric(
