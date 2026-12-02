@@ -11,7 +11,7 @@ import tempfile
 import time
 import warnings
 from copy import copy as shallow_copy
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from html import escape as html_escape
 
 import pandas as pd
@@ -6029,6 +6029,268 @@ def _save_auth_db(db):
         st.stop()
 
 
+
+# ------------------------------------------------------------
+# RIWAYAT AKTIVITAS (login, upload SO, konsolidasi)
+# ------------------------------------------------------------
+# Disimpan terpisah dari data akun: di Supabase pada tabel
+# auth_store yang sama (baris id = 2, tidak perlu membuat tabel
+# baru), atau di file auth_history.json kalau Supabase belum
+# dikonfigurasi. Hanya admin yang bisa melihatnya.
+
+HISTORY_ROW_ID = 2
+HISTORY_MAX_ENTRIES = 1000
+HISTORY_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "auth_history.json",
+)
+
+
+def _now_wib():
+    return datetime.now(
+        timezone(timedelta(hours=7))
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _history_read():
+    """Return list riwayat (kosong kalau belum ada)."""
+
+    cfg = _remote_cfg()
+
+    if cfg:
+        url, key = cfg
+
+        try:
+            resp = requests.get(
+                url,
+                params={
+                    "id": f"eq.{HISTORY_ROW_ID}",
+                    "select": "data",
+                },
+                headers=_remote_headers(key),
+                timeout=10,
+            )
+        except requests.RequestException as exc:
+            raise AuthStorageError(_conn_error_text(exc, url))
+
+        if resp.status_code != 200:
+            raise AuthStorageError(
+                f"Database menolak permintaan baca riwayat "
+                f"(HTTP {resp.status_code}): {resp.text[:200]}"
+            )
+
+        rows = resp.json()
+        data = rows[0]["data"] if rows else {}
+
+    else:
+        if not os.path.exists(HISTORY_PATH):
+            return []
+
+        try:
+            with open(HISTORY_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            raise AuthStorageError(
+                f"File riwayat tidak bisa dibaca "
+                f"({exc.__class__.__name__})."
+            )
+
+    items = data.get("items") if isinstance(data, dict) else None
+
+    return items if isinstance(items, list) else []
+
+
+def _history_write(items):
+
+    payload = {"items": items[-HISTORY_MAX_ENTRIES:]}
+
+    cfg = _remote_cfg()
+
+    if cfg:
+        url, key = cfg
+
+        try:
+            resp = requests.post(
+                url,
+                params={"on_conflict": "id"},
+                headers=_remote_headers(
+                    key,
+                    {
+                        "Prefer": (
+                            "resolution=merge-duplicates,"
+                            "return=minimal"
+                        )
+                    },
+                ),
+                data=json.dumps(
+                    {"id": HISTORY_ROW_ID, "data": payload},
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                timeout=10,
+            )
+        except requests.RequestException as exc:
+            raise AuthStorageError(_conn_error_text(exc, url))
+
+        if resp.status_code not in (200, 201, 204):
+            raise AuthStorageError(
+                f"Database menolak permintaan simpan riwayat "
+                f"(HTTP {resp.status_code}): {resp.text[:200]}"
+            )
+
+        return
+
+    tmp = HISTORY_PATH + ".tmp"
+
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, HISTORY_PATH)
+    except OSError as exc:
+        raise AuthStorageError(
+            f"Tidak bisa menulis file riwayat ({exc})."
+        )
+
+
+def log_activity(
+    event,
+    detail="",
+    result="",
+    username=None,
+    display_name=None,
+):
+    """
+    Catat satu aktivitas. Kalau gagal menyimpan, aplikasi tetap
+    jalan (riwayat tidak boleh mengganggu pekerjaan user).
+    """
+
+    try:
+        if username is None:
+            username = st.session_state.get("auth_username", "")
+
+        if display_name is None:
+            display_name = st.session_state.get(
+                "auth_display_name", ""
+            )
+
+        items = _history_read()
+
+        items.append(
+            {
+                "t": _now_wib(),
+                "u": username or "",
+                "n": display_name or "",
+                "e": event,
+                "d": str(detail)[:300],
+                "r": str(result)[:300],
+            }
+        )
+
+        _history_write(items)
+
+    except Exception:
+        pass
+
+
+def render_history_page():
+    """Halaman 'Riwayat Aktivitas' (khusus admin)."""
+
+    st.subheader("📜 Riwayat Aktivitas")
+
+    st.caption(
+        "Login, upload SO, dan konsolidasi Excel beserta ringkasan "
+        f"hasilnya. Waktu dalam WIB. Disimpan maksimal "
+        f"{HISTORY_MAX_ENTRIES} aktivitas terakhir."
+    )
+
+    try:
+        items = _history_read()
+    except AuthStorageError as exc:
+        st.error(str(exc))
+        return
+
+    if not items:
+        st.info("Belum ada aktivitas tercatat.")
+        return
+
+    df = pd.DataFrame(items)
+
+    for col in ("t", "u", "n", "e", "d", "r"):
+        if col not in df.columns:
+            df[col] = ""
+
+    df = df[["t", "u", "n", "e", "d", "r"]].fillna("")
+
+    df.columns = [
+        "Waktu (WIB)",
+        "Username",
+        "Nama",
+        "Aktivitas",
+        "Detail",
+        "Hasil",
+    ]
+
+    df = df.iloc[::-1].reset_index(drop=True)
+
+    f1, f2 = st.columns(2)
+
+    with f1:
+        pick_users = st.multiselect(
+            "Filter user",
+            sorted(df["Username"].unique()),
+            key="hist_filter_user",
+        )
+
+    with f2:
+        pick_events = st.multiselect(
+            "Filter aktivitas",
+            sorted(df["Aktivitas"].unique()),
+            key="hist_filter_event",
+        )
+
+    view = df
+
+    if pick_users:
+        view = view[view["Username"].isin(pick_users)]
+
+    if pick_events:
+        view = view[view["Aktivitas"].isin(pick_events)]
+
+    st.caption(f"{len(view)} dari {len(df)} aktivitas.")
+
+    st.dataframe(
+        view,
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.download_button(
+        "⬇️ Unduh Riwayat (CSV)",
+        data=view.to_csv(index=False).encode("utf-8-sig"),
+        file_name="riwayat_aktivitas.csv",
+        mime="text/csv",
+        use_container_width=True,
+        key="hist_download_csv",
+    )
+
+    with st.expander("🗑️ Hapus semua riwayat"):
+        sure = st.checkbox(
+            "Saya yakin ingin menghapus seluruh riwayat",
+            key="hist_clear_confirm",
+        )
+
+        if st.button(
+            "Hapus Riwayat",
+            disabled=not sure,
+            key="hist_clear_btn",
+        ):
+            try:
+                _history_write([])
+                st.success("Riwayat dihapus.")
+                st.rerun()
+            except AuthStorageError as exc:
+                st.error(str(exc))
+
+
 # ------------------------------------------------------------
 # Token login (disimpan di browser) -- supaya refresh / "Ingat saya" berfungsi
 # ------------------------------------------------------------
@@ -6487,6 +6749,8 @@ def _set_security_question(
 
 
 def _do_logout():
+    log_activity("Logout")
+
     for key in (
         "auth_username",
         "auth_role",
@@ -6580,8 +6844,19 @@ def _render_login_view(db):
                 remember,
             )
             st.session_state.pop("auth_logged_out", None)
+            log_activity(
+                "Login",
+                username=uname,
+                display_name=display_name,
+            )
             st.rerun()
         else:
+            log_activity(
+                "Login gagal",
+                detail=err,
+                username=username.strip().lower(),
+                display_name="",
+            )
             st.error(err)
 
     st.markdown(
@@ -8465,6 +8740,22 @@ def render_consolidator_page():
                 include_original=include_original,
             )
 
+        _res = st.session_state["consol_result"]
+
+        _names = ", ".join(name for name, _ in payload)
+
+        log_activity(
+            "Konsolidasi Excel",
+            detail=f"{len(payload)} file: {_names}",
+            result=(
+                f"{_res['file_count']} file, "
+                f"{_res['sheet_count']} sheet, "
+                f"{_res['row_count']} baris, "
+                f"QTY {consol_format_number(_res['qty'])}, "
+                f"{_res['unique']} barcode unik"
+            ),
+        )
+
     result = st.session_state.get("consol_result")
 
     st.markdown("---")
@@ -8596,12 +8887,17 @@ with st.sidebar:
         + ")"
     )
 
+    _menu_options = [
+        "📊 Analisa Stock Opname",
+        "🧮 Konsolidasi Excel",
+    ]
+
+    if st.session_state.auth_role == "admin":
+        _menu_options.append("📜 Riwayat Aktivitas")
+
     st.radio(
         "Menu",
-        [
-            "📊 Analisa Stock Opname",
-            "🧮 Konsolidasi Excel",
-        ],
+        _menu_options,
         key="app_menu",
     )
 
@@ -8636,6 +8932,17 @@ if (
 # ============================================================
 # MENU: KONSOLIDASI EXCEL (halaman terpisah dari Analisa SO)
 # ============================================================
+
+if (
+    st.session_state.get("app_menu") == "📜 Riwayat Aktivitas"
+    and st.session_state.get("auth_role") == "admin"
+):
+    _render_app_header()
+
+    render_history_page()
+
+    st.stop()
+
 
 if st.session_state.get("app_menu") == "🧮 Konsolidasi Excel":
     _render_app_header()
@@ -9041,6 +9348,41 @@ total_deduct = min(
     total_hm_denda
     + compensation,
 )
+
+
+# ============================================================
+# RIWAYAT: UPLOAD SO
+# ============================================================
+
+_upload_sig = (
+    f"{uploaded_file.name}|{len(file_bytes)}|"
+    f"{selected_sheet}|{so_stage}"
+)
+
+if st.session_state.get("hist_last_upload") != _upload_sig:
+
+    st.session_state["hist_last_upload"] = _upload_sig
+
+    _g = summary[summary["Kategori"] == "GRAND TOTAL"].iloc[0]
+
+    _hasil = (
+        f"{len(df)} baris | Selisih {_g['Selisih']:,.0f} pcs | "
+        f"Nilai Rp {_g['Nilai Selisih (Rp)']:,.0f}"
+    )
+
+    if is_final:
+        _hasil += f" | Total Deduct Rp {total_deduct:,.0f}"
+
+    log_activity(
+        "Upload SO",
+        detail=(
+            f"{uploaded_file.name} (sheet {selected_sheet}) | "
+            f"{report_type} | Loc {metadata['Loc'] or '-'} | "
+            f"Tgl {metadata['Date'] or '-'} | "
+            f"No {metadata['OpnameNo'] or '-'}"
+        ),
+        result=_hasil,
+    )
 
 
 # ============================================================
