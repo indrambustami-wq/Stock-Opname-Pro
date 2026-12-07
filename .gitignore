@@ -1,0 +1,16 @@
+# File data akun & riwayat lokal
+auth_users.json
+auth_history.json
+*auth*backup*.json
+
+# Rahasia & konfigurasi lokal
+.streamlit/secrets.toml
+.env
+.env.*
+
+# Python cache & environment
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+.DS_Store
