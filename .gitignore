@@ -14,3 +14,8 @@ __pycache__/
 venv/
 .venv/
 .DS_Store
+
+*.txt
+!requirements.txt
+app*.py
+!app18new_mobile.py
