@@ -42,7 +42,6 @@ Stock-Opname-Pro/
 ├── .devcontainer/          # Konfigurasi environment container
 ├── .gitignore              # Daftar file sensitif & cache yang diabaikan Git
 ├── app18new_mobile.py      # File utama aplikasi Streamlit (aktif)
-├── app19new_mobile.py      # Versi pengembangan lanjutan aplikasi
 ├── requirements.txt        # Daftar dependensi library Python
 └── README.md               # Dokumentasi proyek
 ```
