@@ -2541,9 +2541,13 @@ def create_final_excel(
     include_hm=True,
     report_stage=None,
     categories=None,
+    scan_rows=None,
 ):
     """
     Membuat workbook FINAL.
+
+    scan_rows (opsional) = data REKAP SHEET hasil Konsolidasi Excel;
+    kalau diisi, workbook mendapat sheet tambahan "SCAN".
 
     report_stage menentukan judul laporan & nama sheet:
       "Sementara" -> LAPORAN ANALISA SEMENTARA / ANALISA SEMENTARA
@@ -3987,6 +3991,13 @@ def create_final_excel(
                     cell.alignment = Alignment(
                         vertical="center"
                     )
+
+    # ========================================================
+    # SHEET SCAN (data REKAP SHEET dari Konsolidasi Excel)
+    # ========================================================
+
+    if scan_rows:
+        consol_write_scan_sheet(wb, scan_rows)
 
     # ========================================================
     # OUTPUT BYTES
@@ -8406,6 +8417,37 @@ def consol_write_rekap_pivots(sheet, records, start_col=7):
     sheet.column_dimensions[get_column_letter(col_i)].width = 14
 
 
+def consol_write_scan_sheet(workbook, records, title="SCAN"):
+    """
+    Tambahkan sheet SCAN ke workbook: salinan data REKAP SHEET hasil
+    Konsolidasi Excel (BARCODE, QTY, RAK / KET, SHEET, FILE).
+    Barcode ditulis sebagai teks supaya nol di depan tidak hilang.
+    """
+
+    sheet = workbook.create_sheet(title)
+
+    sheet.append(CONSOL_REKAP_HEADER)
+
+    for barcode, qty, ket, sheet_name, file_label in records:
+        sheet.append(
+            [
+                consol_clean_cell(barcode),
+                consol_number(qty),
+                consol_clean_cell(ket),
+                consol_clean_cell(sheet_name),
+                consol_clean_cell(file_label),
+            ]
+        )
+
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+
+    for letter, width in zip("ABCDE", (24, 10, 18, 18, 26)):
+        sheet.column_dimensions[letter].width = width
+
+    return sheet
+
+
 def consol_build_excel(
     records,
     pivot_items,
@@ -8598,6 +8640,9 @@ def consol_run(
         "qty": total_qty,
         "unique": len(pivot_items),
         "errors": processed["errors"],
+        # Data REKAP SHEET lengkap (BARCODE, QTY, RAK / KET, SHEET,
+        # FILE). Dipakai untuk sheet SCAN di hasil Analisa SO.
+        "records": records,
         "pivot_preview": pd.DataFrame(
             [
                 (b, consol_number(t))
@@ -9049,6 +9094,36 @@ with st.sidebar:
         penalty_percent = 0.0
         compensation = 0.0
         compensation_note = ""
+
+    # ---- SCAN: MULAI ----
+    # Sheet SCAN di Excel hasil Analisa = data REKAP SHEET dari
+    # menu Konsolidasi Excel (hasil proses terakhir di sesi ini).
+    _scan_source = st.session_state.get("consol_result") or {}
+
+    _scan_records = _scan_source.get("records") or []
+
+    scan_rows = None
+
+    if _scan_records:
+        if st.checkbox(
+            "Tambahkan sheet SCAN "
+            f"({consol_format_number(len(_scan_records))} baris)",
+            value=True,
+            key="include_scan_sheet",
+            help=(
+                "Isi sheet SCAN diambil dari REKAP SHEET hasil menu "
+                "Konsolidasi Excel yang terakhir diproses "
+                f"({_scan_source.get('file_count', 0)} file): "
+                "BARCODE, QTY, RAK / KET, SHEET, FILE."
+            ),
+        ):
+            scan_rows = _scan_records
+    else:
+        st.caption(
+            "ℹ️ Sheet SCAN: proses file scan di menu 🧮 Konsolidasi "
+            "Excel dulu, lalu kembali ke sini."
+        )
+    # ---- SCAN: SELESAI ----
 
     st.markdown("---")
 
@@ -9827,6 +9902,7 @@ try:
         include_hm=is_final,
         report_stage=so_stage,
         categories=categories,
+        scan_rows=scan_rows,
     )
 
     file_prefix = (
