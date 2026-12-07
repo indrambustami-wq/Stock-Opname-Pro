@@ -1,13 +1,17 @@
 # Stock-Opname-Pro
 
-Aplikasi berbasis web menggunakan **Python** dan **Streamlit** untuk analisis *stock-opname*, rekapitulasi selisih stok, perhitungan pemotongan (*deduction*), manajemen akses pengguna, serta pembuatan laporan otomatis dalam format Excel dan Word.
+Aplikasi berbasis web menggunakan **Python** dan **Streamlit** untuk analisis *stock-opname*, konsolidasi data scan multi-file, koreksi cepat hasil kroscek secara *real-time*, perhitungan pemotongan (*deduction*), manajemen akses pengguna, serta pembuatan laporan otomatis dalam format Excel, Word, dan Email.
 
 ## Fitur Utama
-* **Analisis & Rekap Stok:** Membandingkan data stok sistem dengan hasil hitung fisik secara cepat dan akurat.
-* **Perhitungan Pemotongan (Deduction):** Menghitung selisih dan nominal pemotongan sesuai aturan yang berlaku.
-* **Manajemen Akun & Hak Akses:** Sistem login, pendaftaran akun baru dengan persetujuan admin, dan penyimpanan data akun berbasis database cloud (**Supabase**) maupun cadangan lokal.
-* **Ekspor Laporan Otomatis:** Menghasilkan dokumen laporan siap pakai dalam format **Excel (`.xlsx`)** dan **Word (`.docx`)**.
-* **Tampilan Responsif:** Antarmuka dioptimalkan untuk penggunaan pada perangkat *desktop* maupun *mobile*.
+* **Analisis & Kategorisasi Otomatis:** Mengelompokkan data stok ke dalam kategori `KLOP`, `UNIFORM` (khusus Gaudi), `SHOPBAG`, `TERTUKAR` (otomatis mendeteksi pasangan selisih & kemiripan nomor barcode), `MINUS`, dan `PLUS`.
+* **Koreksi Cepat Data di Web:** Mengedit angka `Qty Fisik` secara langsung di antarmuka web saat kroscek lapangan, dengan perhitungan ulang otomatis ke seluruh rekap, KPI, *deduction*, serta file laporan.
+* **Konsolidasi Excel Multi-File & Multi-Sheet:** Menggabungkan berbagai format file scan (`1 kolom`, `2 kolom`, maupun pasangan multi-kolom seperti `WALL 1 | QTY`) menjadi ringkasan `PIVOT` dan `REKAP SHEET` yang dapat langsung disisipkan sebagai sheet `SCAN` pada laporan analisa.
+* **Perhitungan Pemotongan (Deduction):** Menghitung denda persentase dan kompensasi secara otomatis untuk laporan **SO IC (Sementara & Final)**, serta mode khusus tanpa *deduction* untuk **SO Mandiri (Toko)**.
+* **Ekspor Laporan 3 Format:**
+  * **Microsoft Excel (`.xlsx`):** Dilengkapi rumus aktif, format Rupiah/warna otomatis, *grouping* baris `KLOP`, dan sheet `SCAN`.
+  * **Berita Acara Word (`.docx`):** Dokumen formal lengkap dengan kop surat, tabel rekap, perhitungan *deduction*, dan kolom tanda tangan.
+  * **Format Email HTML:** Siap salin (*one-click copy*) dengan tabel dan warna yang tetap rapi saat ditempel ke Gmail atau Outlook.
+* **Manajemen Akun & Riwayat Aktivitas:** Sistem autentikasi dengan enkripsi PBKDF2-SHA256, persetujuan pendaftaran user oleh admin, sesi login otomatis, dan pencatatan riwayat aktivitas terintegrasi dengan database **Supabase**.
 
 ## Persiapan & Instalasi Lokal
 
@@ -22,14 +26,14 @@ Aplikasi berbasis web menggunakan **Python** dan **Streamlit** untuk analisis *s
    pip install -r requirements.txt
    ```
 
-3. **Konfigurasi Secrets (Untuk Database Supabase):**
-   Buat folder `.streamlit` lalu buat file `.streamlit/secrets.toml` dan isi kredensial berikut:
+3. **Konfigurasi Secrets (Database Supabase & Password Awal Admin):**
+   Buat folder `.streamlit` di dalam direktori proyek, lalu buat file `.streamlit/secrets.toml` dengan isi berikut:
    ```toml
-   SUPABASE_URL = "https://xxxx.supabase.co"
-   SUPABASE_KEY = "isi-dengan-service-role-atau-secret-key"
-   ADMIN_INITIAL_PASSWORD = "password-awal-admin"
+   SUPABASE_URL = "https://supabase.co"
+   SUPABASE_KEY = "isi-dengan-secret-atau-service-role-key"
+   ADMIN_INITIAL_PASSWORD = "password-awal-admin-minimal-6-karakter"
    ```
-   *(Catatan: Jika `secrets.toml` tidak diatur saat dijalankan secara lokal, aplikasi akan otomatis menggunakan penyimpanan lokal `auth_users.json` dan `auth_history.json`).*
+   *(Catatan: Jika `secrets.toml` tidak diatur saat dijalankan lokal, aplikasi menggunakan penyimpanan cadangan `auth_users.json` dan `auth_history.json` apabila sudah tersedia).*
 
 4. **Jalankan aplikasi:**
    ```bash
@@ -40,9 +44,8 @@ Aplikasi berbasis web menggunakan **Python** dan **Streamlit** untuk analisis *s
 ```text
 Stock-Opname-Pro/
 ├── .devcontainer/          # Konfigurasi environment container
-├── .gitignore              # Daftar file sensitif & cache yang diabaikan Git
-├── app18new_mobile.py      # File utama aplikasi Streamlit (aktif)
+├── .gitignore              # Daftar file sensitif, lokal, & cache yang diabaikan Git
+├── app18new_mobile.py      # Kode utama aplikasi Streamlit
 ├── requirements.txt        # Daftar dependensi library Python
 └── README.md               # Dokumentasi proyek
 ```
-
