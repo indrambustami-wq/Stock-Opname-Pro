@@ -5675,7 +5675,6 @@ AUTH_SESSION_SECONDS = 12 * 3600
 # kali dijalankan). Sebaiknya isi ADMIN_INITIAL_PASSWORD di Secrets
 # supaya password default ini tidak dipakai.
 DEFAULT_ADMIN_USERNAME = "indra"
-DEFAULT_ADMIN_PASSWORD = "ubah-password-ini"
 
 PBKDF2_ITERATIONS = 200_000
 
@@ -5965,10 +5964,15 @@ def _write_auth_store(db):
 
 
 def _new_default_db():
+    init_pwd = _secret("ADMIN_INITIAL_PASSWORD")
 
-    salt_hex, digest = _hash_password(
-        _secret("ADMIN_INITIAL_PASSWORD", DEFAULT_ADMIN_PASSWORD)
-    )
+    if not init_pwd or len(init_pwd.strip()) < 6:
+        raise AuthStorageError(
+            "ADMIN_INITIAL_PASSWORD belum diatur di Secrets (atau kurang dari 6 karakter). "
+            "Tambahkan ADMIN_INITIAL_PASSWORD di Streamlit Secrets terlebih dahulu."
+        )
+
+    salt_hex, digest = _hash_password(init_pwd.strip())
 
     return {
         "admin": {
@@ -5979,6 +5983,7 @@ def _new_default_db():
         "users": {},
         "cookie_secret": os.urandom(32).hex(),
     }
+
 
 
 def _load_auth_db():
@@ -9351,6 +9356,122 @@ try:
     df = prepare_data(
         df_raw
     )
+
+    # ========================================================
+    # KOREKSI CEPAT LANGSUNG DI WEB (MENYATU DENGAN BARIS TOTAL)
+    # ========================================================
+    _editor_sig = f"{uploaded_file.name}_{len(file_bytes)}_{selected_sheet}"
+    if st.session_state.get("so_editor_sig") != _editor_sig:
+        st.session_state["so_editor_sig"] = _editor_sig
+        st.session_state["so_edits"] = {}
+
+    _edits = st.session_state.setdefault("so_edits", {})
+
+    # Terapkan perubahan Qty Fisik sebelumnya dari session_state
+    if _edits:
+        for _idx, _new_fisik in _edits.items():
+            if _idx in df.index:
+                df.at[_idx, "Qty Fisik"] = _new_fisik
+
+        df["Selisih"] = (df["Qty Fisik"] - df["Qty POS"]).round(6)
+        df["Total"] = (df["Selisih"] * df["Price"]).round(2)
+        df["Total HM"] = (df["Selisih"] * df["HM"]).round(2)
+
+    with st.expander(
+        "✏️ Koreksi Cepat Data (Edit Qty Fisik Langsung)",
+        expanded=bool(_edits),
+    ):
+        st.caption(
+            "Ubah angka pada kolom **Qty Fisik** jika ada koreksi hasil kroscek. "
+            "Seluruh kategori, KPI, Deduct, Excel, Word, dan Email akan otomatis terhitung ulang."
+        )
+
+        f_col1, f_col2, f_col3 = st.columns([2, 2, 1])
+        with f_col1:
+            search_kw = st.text_input(
+                "Cari Barcode / Artikel",
+                placeholder="Ketik barcode atau artikel...",
+                key="so_editor_search",
+            ).strip().lower()
+        with f_col2:
+            only_diff = st.checkbox(
+                "Hanya tampilkan yang ada selisih (disarankan)",
+                value=True,
+                key="so_editor_only_diff",
+            )
+        with f_col3:
+            st.write("")
+            if _edits and st.button("🔄 Reset Edit", use_container_width=True):
+                st.session_state["so_edits"] = {}
+                st.rerun()
+
+        view_mask = pd.Series(True, index=df.index)
+        if only_diff:
+            # Tetap tampilkan baris yang sudah terlanjur diedit meski selisihnya jadi 0
+            view_mask &= (df["Selisih"] != 0) | (df.index.isin(_edits.keys()))
+        if search_kw:
+            view_mask &= (
+                df["Barcode"].str.lower().str.contains(search_kw, na=False)
+                | df["Artikel"].str.lower().str.contains(search_kw, na=False)
+            )
+
+        edit_cols = ["Barcode", "Golongan", "Artikel", "Price", "Qty POS", "Qty Fisik", "Selisih"]
+        if is_final:
+            edit_cols.append("HM")
+
+        # Semua kolom dikunci kecuali "Qty Fisik"
+        locked_cols = [c for c in edit_cols if c != "Qty Fisik"]
+
+        # Gabungkan data yang ditampilkan dengan 1 baris TOTAL di paling bawah
+        filtered_df = df.loc[view_mask, edit_cols].copy()
+        total_row_dict = {
+            "Barcode": "TOTAL",
+            "Golongan": f"{len(filtered_df):,} baris",
+            "Artikel": "",
+            "Price": None,
+            "Qty POS": float(filtered_df["Qty POS"].sum()),
+            "Qty Fisik": float(filtered_df["Qty Fisik"].sum()),
+            "Selisih": float(filtered_df["Selisih"].sum()),
+        }
+        if is_final:
+            total_row_dict["HM"] = None
+
+        total_row_df = pd.DataFrame([total_row_dict], index=[-1])
+        combined_editor_df = pd.concat([filtered_df, total_row_df])[edit_cols]
+
+        edited_view = st.data_editor(
+            combined_editor_df,
+            disabled=locked_cols,
+            use_container_width=True,
+            hide_index=True,
+            key=f"so_data_editor_{_editor_sig}_{only_diff}_{search_kw}",
+            column_config={
+                "Price": st.column_config.NumberColumn("Price", format="%,.0f"),
+                "Qty POS": st.column_config.NumberColumn("Qty POS", format="%,.0f"),
+                "Qty Fisik": st.column_config.NumberColumn("Qty Fisik", min_value=0, step=1, format="%,.0f"),
+                "Selisih": st.column_config.NumberColumn("Selisih", format="%,.0f"),
+                "HM": st.column_config.NumberColumn("HM", format="%,.0f"),
+            },
+        )
+
+        # Deteksi Qty Fisik yang baru saja diubah (abaikan baris __TOTAL_ROW__)
+        changed = False
+        for idx, row in edited_view.iterrows():
+            if idx == -1 or idx not in df.index:
+                continue
+
+            old_fisik = float(df.at[idx, "Qty Fisik"])
+            new_fisik = float(row["Qty Fisik"] if pd.notna(row["Qty Fisik"]) else old_fisik)
+
+            if abs(new_fisik - old_fisik) > 1e-6:
+                _edits[idx] = new_fisik
+                changed = True
+
+        if changed:
+            st.rerun()
+
+        if _edits:
+            st.info(f"✅ Terdapat **{len(_edits)} baris** yang `Qty Fisik`-nya telah dikoreksi.")
 
     # Format khusus Gaudi (kategori UNIFORM, tidak ikut
     # deduct); brand dikenali dari kode Loc.
