@@ -1,17 +1,21 @@
 # Stock-Opname-Pro
 
-Aplikasi berbasis web menggunakan **Python** dan **Streamlit** untuk analisis *stock-opname*, konsolidasi data scan multi-file, koreksi cepat hasil kroscek secara *real-time*, perhitungan pemotongan (*deduction*), manajemen akses pengguna, serta pembuatan laporan otomatis dalam format Excel, Word, dan Email.
+Aplikasi berbasis web menggunakan **Python** dan **Streamlit** untuk analisis *stock-opname*, konsolidasi data scan multi-file, pencocokan Master Data SKU (`.zip`), koreksi cepat hasil kroscek secara *real-time*, perhitungan pemotongan (*deduction*), manajemen akses pengguna, serta pembuatan laporan otomatis dalam format Excel, Word, dan Email.
 
 ## Fitur Utama
 * **Analisis & Kategorisasi Otomatis:** Mengelompokkan data stok ke dalam kategori `KLOP`, `UNIFORM` (khusus Gaudi), `SHOPBAG`, `TERTUKAR` (otomatis mendeteksi pasangan selisih & kemiripan nomor barcode), `MINUS`, dan `PLUS`.
-* **Koreksi Cepat Data di Web:** Mengedit angka `Qty Fisik` secara langsung di antarmuka web saat kroscek lapangan, dengan perhitungan ulang otomatis ke seluruh rekap, KPI, *deduction*, serta file laporan.
-* **Konsolidasi Excel Multi-File & Multi-Sheet:** Menggabungkan berbagai format file scan (`1 kolom`, `2 kolom`, maupun pasangan multi-kolom seperti `WALL 1 | QTY`) menjadi ringkasan `PIVOT` dan `REKAP SHEET` yang dapat langsung disisipkan sebagai sheet `SCAN` pada laporan analisa.
+* **Integrasi Master Data SKU (`.zip`):**
+  * Mendukung unggah file arsip `.zip` berisi master stok (`.txt`, `.csv`, `.xlsx`, `.xls`) dengan pembersihan karakter otomatis pada barcode.
+  * Menambahkan kolom **`SKU`** di sebelah `Artikel` pada laporan Excel Analisa SO (disembunyikan secara bawaan agar tampilan ringkas dan dapat di-*unhide* kapan saja).
+  * Membuat sheet **`REPORT`** otomatis pada hasil Konsolidasi Excel berisi rekap per `Artikel` dan `Detail` per `Barcode` lengkap dengan konversi **Category Name**, **Description**, **Price (`HJ`)**, dan **Total Price**.
+* **Koreksi Cepat Data di Web:** Mengedit angka `Qty Fisik` secara langsung di antarmuka web saat kroscek lapangan (dilengkapi baris `TOTAL` dinamis), dengan perhitungan ulang otomatis ke seluruh rekap, KPI, *deduction*, serta file laporan.
+* **Konsolidasi Excel Multi-File & Multi-Sheet:** Menggabungkan berbagai format file scan (`1 kolom`, `2 kolom`, maupun pasangan multi-kolom seperti `WALL 1 | QTY`) menjadi ringkasan `PIVOT`, `REKAP SHEET`, dan `REPORT`, serta dapat langsung disisipkan sebagai sheet **`SCAN`** (lengkap dengan tabel pivot ringkasan per file dan per rak/sheet) pada laporan analisa.
 * **Perhitungan Pemotongan (Deduction):** Menghitung denda persentase dan kompensasi secara otomatis untuk laporan **SO IC (Sementara & Final)**, serta mode khusus tanpa *deduction* untuk **SO Mandiri (Toko)**.
 * **Ekspor Laporan 3 Format:**
-  * **Microsoft Excel (`.xlsx`):** Dilengkapi rumus aktif, format Rupiah/warna otomatis, *grouping* baris `KLOP`, dan sheet `SCAN`.
+  * **Microsoft Excel (`.xlsx`):** Dilengkapi rumus aktif, format Rupiah/warna otomatis, *grouping* baris `KLOP`, kolom `SKU` tersembunyi, dan sheet `SCAN`.
   * **Berita Acara Word (`.docx`):** Dokumen formal lengkap dengan kop surat, tabel rekap, perhitungan *deduction*, dan kolom tanda tangan.
   * **Format Email HTML:** Siap salin (*one-click copy*) dengan tabel dan warna yang tetap rapi saat ditempel ke Gmail atau Outlook.
-* **Manajemen Akun & Riwayat Aktivitas:** Sistem autentikasi dengan enkripsi PBKDF2-SHA256, persetujuan pendaftaran user oleh admin, sesi login otomatis, dan pencatatan riwayat aktivitas terintegrasi dengan database **Supabase**.
+* **Manajemen Akun & Riwayat Aktivitas:** Sistem autentikasi dengan enkripsi PBKDF2-SHA256, persetujuan pendaftaran user oleh admin, sesi login otomatis, dan pencatatan riwayat aktivitas WIB terintegrasi dengan database **Supabase**.
 
 ## Persiapan & Instalasi Lokal
 
