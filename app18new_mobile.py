@@ -1,3 +1,6 @@
+import time
+import warnings
+import zipfile
 import base64
 import csv
 import hashlib
@@ -1141,6 +1144,7 @@ DETAIL_COLUMNS = [
     "Barcode",
     "Golongan",
     "Artikel",
+    "SKU",
     "Price",
     "Qty Fisik",
     "Qty POS",
@@ -1150,6 +1154,167 @@ DETAIL_COLUMNS = [
     "Total HM",
     "Remark",
 ]
+
+
+# Master Category SKU (kode 3 huruf -> Category Name)
+SKU_CATEGORY_NAMES = {
+    "HIHEEL": "Hi heel", "FLAT": "Flat", "BOOT": "Boot", "BROOCH": "Brooch",
+    "HEADBANDS": "Headbands", "JACKET": "Jacket", "SHIRT": "Shirt", "UWB": "Bra",
+    "PANTS": "Pants", "UWP": "Underpants", "HANDBAG": "HandBag", "TRAVELBAG": "Travel Bag",
+    "BASEBALLHAT": "Baseball Hat", "COWBOY": "Cowboy", "TOPHAT": "Top Hat", "VEST": "Vest",
+    "A/C": "ACCESSORIES", "ABG": "ACCESSORIES BAG", "ABT": "ACCESSORIES BELT",
+    "AHB": "ACESSORIES HAIR BAND", "AJH": "ACCESSORIES HAT", "AJW": "ACCESSORIES JEWELRY",
+    "ASO": "ACCESSORIES SHOES", "ASW": "ACCESSORIES SHAWL", "B/L": "BLOUSE",
+    "BJN": "BOTTOMS JEANS", "BPT": "BOTTOMS PANTS", "BSK": "BOTTOMS SKIRT",
+    "C/J": "JEANS", "C/L": "PANTS", "D/P": "WALLET", "DCS": "DRESS CASUAL",
+    "DFR": "DRESS FORMAL", "DSF": "DRESS SEMI FORMAL", "E/L": "BELT", "F/L": "SHOES",
+    "H/T": "HAT", "HWA": "HARDWARE ACCESSORIES", "HWB": "HAREWARE BLOUSE, T SHIRT",
+    "HWC": "HARDWARE CELANA, ROK", "HWD": "HARDWARE DRESS", "HWJ": "HARDWARE JACKET",
+    "J/K": "JACKET", "JPT": "JUMP PANT", "JSK": "JUMP SKIRT", "LWR": "SLEEP WEAR",
+    "R/K": "SKIRT", "S/N": "DRESS", "T/S": "BAG", "TBS": "TOPS BLOUSE",
+    "TBT": "TOPS BASIC TEE", "TCG": "TOPS CARDIGAN", "TCM": "TOPS CAMISOLE",
+    "TJC": "TOPS JACKET", "TPS": "TOPS POLO SHIRT", "TSH": "TOPS SHIRT",
+    "TTT": "TOPS TUBE TOP", "TVS": "TOPS VEST", "W/T": "WATCH", "LABEL": "LABEL",
+    "HANGTAG": "HANGTAG", "LOCKPIN": "LOCKPIN", "BUTTON": "BUTTON", "LACE": "LACE",
+    "ZIPPER": "ZIPPER", "RIBBON": "RIBBON", "STUDS": "STUDS", "WOVEN": "WOVEN",
+    "JERSEY": "JERSEY", "DENIM": "DENIM", "FURING": "FURING", "METER": "METER",
+    "KG": "KG", "NN": "Not identified", "ASA1": "ACCESSORIES SONNY ANGEL 1",
+    "ASA2": "ACCESSORIES SONNY ANGEL 2", "ASA3": "ACCESSORIES SONNY ANGEL 3",
+    "DISPLAY ONLY": "DISPLAY ONLY", "ASA": "ACCESSORIES SONNY ANGEL",
+    "AGL": "ACCESSORIES GLASSES", "MAIN LABEL": "MAIN LABEL", "SIZE LABEL": "SIZE LABEL",
+    "TRIMMINGS": "TRIMMINGS", "UNF": "UNF", "BARCODE": "BARCODE", "KANCING": "Kancing",
+    "CARE LABEL": "Care Label", "PRO": "PRO", "BBP": "BOTTOM BASIC PANTS",
+    "GC100": "GIFT CARD 100000", "GC200": "GIFT CARD 200000",
+    "SHOPPING BAG": "Shopping Bag", "PLAT": "PLAT", "RIVET": "RIVET",
+    "WASHING LABEL": "WASHING LABEL", "ZIPER": "ZIPER", "HANGTAG HWR": "HANGTAG HWR",
+    "LABEL HWR": "LABEL HWR", "PLAT HWR": "PLAT HWR", "RIVET HWR": "RIVET HWR",
+    "SIZE LABEL HWR": "SIZE LABEL HWR", "WASHING LABEL HWR": "WASHING LABEL HWR",
+    "ZIPPER HWR": "ZIPPER HWR", "KANCING HWR": "KANCING HWR", "GIFT": "GIFT",
+    "TPI": "Top Print Tees", "TPT": "Top Print Tees", "TTH": "Top Tees Hardware",
+    "SHOES": "shoes", "ATBS": "ARL TOPS BLOUSE", "TSS": "sweatshirt",
+    "OUTER": "Outer", "PASHMINA": "Pashmina", "BLAZER": "BLAZER",
+    "PSM": "Pashmina", "SDR": "SET DRESS", "STB": "SET TOP BOTTOM",
+    "BMG": "Box MGxHW", "LABEL PRINTING HOLY WOMAN": "LABEL PRINTING HOLY WOMAN",
+    "SLW": "Sleep Wear HW",
+}
+
+
+def resolve_category_name(raw_cat):
+    """Ubah kode kategori di Master SKU (mis. TBS4 / HWA7) menjadi Category Name."""
+    code = str(raw_cat or "").strip()
+    if not code or code.lower() == "nan":
+        return ""
+    up = code.upper()
+    if up in SKU_CATEGORY_NAMES:
+        return SKU_CATEGORY_NAMES[up]
+    # Coba buang angka di belakang (mis. HWA7 -> HWA, TSS4 -> TSS, TBT1 -> TBT)
+    prefix = re.sub(r"\d+$", "", up)
+    if prefix in SKU_CATEGORY_NAMES:
+        return SKU_CATEGORY_NAMES[prefix]
+    return code
+
+
+def load_sku_master_zip(zip_bytes):
+    """
+    Membaca file .zip Master Data (.txt / .csv / .xlsx / .xls),
+    membersihkan tanda petik pada Barcode ('21719 -> 21719),
+    dan mengembalikan:
+      - sku_map: {BARCODE_UPPER: SKU}
+      - meta_map: {BARCODE_UPPER: {"sku": ..., "artikel": ..., "desc": ..., "cat": ..., "hj": float}}
+    """
+    sku_map = {}
+    meta_map = {}
+
+    def _extract_from_df(raw_df):
+        if raw_df is None or raw_df.empty:
+            return
+        cols_norm = {c: re.sub(r"[^a-z0-9]", "", str(c).lower()) for c in raw_df.columns}
+        barcode_col = next((c for c, n in cols_norm.items() if n in ("barcode", "kode", "kodebarang", "nobarcode")), None)
+        sku_col = next((c for c, n in cols_norm.items() if n in ("sku", "skucode", "kodesku", "skuname")), None)
+        art_col = next((c for c, n in cols_norm.items() if n == "artikel"), None)
+        desc_col = next((c for c, n in cols_norm.items() if n in ("description", "desc", "deskripsi")), None)
+        cat_col = next((c for c, n in cols_norm.items() if n in ("kategory", "category", "golongan")), None)
+        hj_col = next((c for c, n in cols_norm.items() if n in ("hj", "price", "hargajual")), None)
+
+        if not barcode_col or not sku_col:
+            return
+
+        use_cols = [c for c in (barcode_col, sku_col, art_col, desc_col, cat_col, hj_col) if c]
+        sub = raw_df[use_cols].dropna(subset=[barcode_col])
+
+        for row in sub.itertuples(index=False):
+            row_dict = dict(zip(use_cols, row))
+            b_val = str(row_dict[barcode_col]).strip().lstrip("'").strip()
+            s_raw = row_dict.get(sku_col)
+            s_val = "" if pd.isna(s_raw) else str(s_raw).strip().lstrip("'").strip()
+            if not b_val or b_val.lower() == "nan":
+                continue
+
+            b_key = b_val.upper()
+            if s_val and s_val.lower() != "nan":
+                sku_map[b_key] = s_val
+
+            # Simpan metadata lengkap (prioritaskan baris yang Description != BLANK / Price > 0)
+            art_val = "" if not art_col or pd.isna(row_dict.get(art_col)) else str(row_dict[art_col]).strip()
+            desc_val = "" if not desc_col or pd.isna(row_dict.get(desc_col)) else str(row_dict[desc_col]).strip()
+            cat_val = "" if not cat_col or pd.isna(row_dict.get(cat_col)) else str(row_dict[cat_col]).strip()
+            hj_val = parse_number(row_dict.get(hj_col)) if hj_col else 0.0
+
+            # Prioritaskan potongan SKU sebelum tanda titik pertama (.)
+         # Contoh: "8G19-TSS4-002.SPL560.Black.M" -> "8G19-TSS4-002"
+            if "." in s_val and s_val.lower() != "nan":
+                art_val = s_val.split(".", 1)[0].strip()
+
+            existing = meta_map.get(b_key)
+            if existing is None or (existing.get("desc", "").upper() in ("", "BLANK") and desc_val.upper() not in ("", "BLANK")) or (existing.get("hj", 0) == 0 and hj_val > 0):
+                meta_map[b_key] = {
+                    "sku": s_val if s_val.lower() != "nan" else (existing.get("sku", "") if existing else ""),
+                    "artikel": art_val or (existing.get("artikel", "") if existing else ""),
+                    "desc": desc_val if desc_val.upper() != "BLANK" else (existing.get("desc", "") if existing else desc_val),
+                    "cat": resolve_category_name(cat_val) or (existing.get("cat", "") if existing else ""),
+                    "hj": hj_val if hj_val > 0 else (existing.get("hj", 0.0) if existing else 0.0),
+                }
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        for member in zf.namelist():
+            if member.endswith("/") or "__MACOSX" in member or os.path.basename(member).startswith("~$"):
+                continue
+            ext = os.path.splitext(member)[1].lower()
+            if ext not in (".txt", ".csv", ".xlsx", ".xls"):
+                continue
+
+            member_bytes = zf.read(member)
+            try:
+                if ext in (".txt", ".csv"):
+                    first_line = member_bytes[:4096].decode("utf-8-sig", errors="ignore").splitlines()[0]
+                    sep = "\t" if "\t" in first_line else (";" if ";" in first_line else ("|" if "|" in first_line else ","))
+
+                    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
+                        try:
+                            for chunk in pd.read_csv(
+                                io.BytesIO(member_bytes),
+                                sep=sep,
+                                dtype=str,
+                                encoding=enc,
+                                chunksize=50_000,
+                                on_bad_lines="skip",
+                            ):
+                                _extract_from_df(chunk)
+                            break
+                        except Exception:
+                            continue
+                else:
+                    eng = "xlrd" if ext == ".xls" else "openpyxl"
+                    xls = pd.ExcelFile(io.BytesIO(member_bytes), engine=eng)
+                    for sh in xls.sheet_names:
+                        df_m = pd.read_excel(xls, sheet_name=sh, dtype=str)
+                        _extract_from_df(df_m)
+            except Exception:
+                continue
+
+    return sku_map, meta_map
+
+
 
 
 # ============================================================
@@ -1610,7 +1775,7 @@ def prepare_data(df):
             df[col]
         )
 
-    # Remark optional
+        # Remark optional
     if "Remark" not in df.columns:
         df["Remark"] = ""
 
@@ -1620,6 +1785,18 @@ def prepare_data(df):
         .astype(str)
         .str.strip()
     )
+
+    # SKU optional (diisi dari file mentah atau Master ZIP)
+    if "SKU" not in df.columns:
+        df["SKU"] = ""
+
+    df["SKU"] = (
+        df["SKU"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+    )
+
 
     # ========================================================
     # CALCULATIONS
@@ -2753,7 +2930,7 @@ def create_final_excel(
     # SUMMARY TABLE D-J
     # ========================================================
 
-    summary_start_col = 4
+    summary_start_col = 5
     summary_header_row = 1
 
     style_summary_header(
@@ -3970,6 +4147,14 @@ def create_final_excel(
         ws.column_dimensions[
             col_letter["HM"]
         ].hidden = True
+        # Sembunyikan kolom SKU di Excel (bisa di-unhide manual jika dibutuhkan).
+    # Aman karena tabel summary di atas memakai baris 1-8 dengan lebar kolomnya
+    # sendiri, dan kolom D tidak terpotong berlebihan karena header "SKU" tetap ada.
+    if "SKU" in col_letter:
+        ws.column_dimensions[
+            col_letter["SKU"]
+        ].hidden = True
+
 
     # Gaudi + Sementara: Total HM (di tabel summary dan tabel
     # detail) juga disembunyikan. Kolom NOTE / deduct (di kolom
@@ -8423,12 +8608,6 @@ def consol_write_rekap_pivots(sheet, records, start_col=7):
 
 
 def consol_write_scan_sheet(workbook, records, title="SCAN"):
-    """
-    Tambahkan sheet SCAN ke workbook: salinan data REKAP SHEET hasil
-    Konsolidasi Excel (BARCODE, QTY, RAK / KET, SHEET, FILE).
-    Barcode ditulis sebagai teks supaya nol di depan tidak hilang.
-    """
-
     sheet = workbook.create_sheet(title)
 
     sheet.append(CONSOL_REKAP_HEADER)
@@ -8450,6 +8629,201 @@ def consol_write_scan_sheet(workbook, records, title="SCAN"):
     for letter, width in zip("ABCDE", (24, 10, 18, 18, 26)):
         sheet.column_dimensions[letter].width = width
 
+    consol_write_rekap_pivots(sheet, records)
+
+    return sheet
+
+def consol_write_report_sheet(
+    workbook,
+    pivot_items,
+    meta_map,
+    report_date="",
+    report_loc="",
+    title="REPORT",
+):
+    """
+    Membuat sheet REPORT di hasil Konsolidasi Excel:
+      - Baris 1-2: Date & Loc
+      - Tabel Atas: Rekap per Artikel (Artikel, Category, Description, Price [HJ], Sum of QTY, Total Price) + Grand Total
+      - Tabel Bawah: Detail per Barcode (Barcode, Artikel, SKUName, Category, Description, Price [HJ], Sum of QTY, Total Price) + Grand Total
+    """
+    sheet = workbook.create_sheet(title, 0)  # ditaruh di sheet paling depan
+
+    header_fill = PatternFill("solid", fgColor=NAVY)
+    total_fill = PatternFill("solid", fgColor=LIGHT_GRAY)
+    white_bold = Font(bold=True, color=WHITE)
+    bold_font = Font(bold=True)
+    thin = Side(style="thin", color="A6A6A6")
+    double_b = Side(style="double", color=BLACK)
+    grid_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    total_border = Border(left=thin, right=thin, top=thin, bottom=double_b)
+
+    # Header Date & Loc
+    sheet["A1"] = "Date"
+    sheet["A1"].font = bold_font
+    sheet["B1"] = report_date or datetime.now().strftime("%Y-%m-%d")
+
+    sheet["A2"] = "Loc"
+    sheet["A2"].font = bold_font
+    sheet["B2"] = report_loc or "-"
+
+    # Bangun data detail per barcode dari pivot_items + meta_map
+    detail_rows = []
+    for barcode, qty in pivot_items:
+        b_key = str(barcode).strip().lstrip("'").strip().upper()
+        info = meta_map.get(b_key, {})
+        detail_rows.append(
+            {
+                "Barcode": str(barcode).strip(),
+                "Artikel": info.get("artikel", ""),
+                "SKUName": info.get("sku", ""),
+                "Category": info.get("cat", ""),
+                "Description": info.get("desc", ""),
+                "Price": float(info.get("hj", 0.0)),
+                "Qty": consol_number(qty),
+            }
+        )
+
+    # Agregasi tabel atas berdasarkan Artikel
+    art_summary = {}
+    for item in detail_rows:
+        art_key = item["Artikel"] or "(Tanpa Artikel)"
+        if art_key not in art_summary:
+            art_summary[art_key] = {
+                "Artikel": art_key,
+                "Category": item["Category"],
+                "Description": item["Description"],
+                "Price": item["Price"],
+                "Qty": 0,
+            }
+        art_summary[art_key]["Qty"] += item["Qty"]
+        if art_summary[art_key]["Price"] == 0 and item["Price"] > 0:
+            art_summary[art_key]["Price"] = item["Price"]
+        if not art_summary[art_key]["Description"] and item["Description"]:
+            art_summary[art_key]["Description"] = item["Description"]
+        if not art_summary[art_key]["Category"] and item["Category"]:
+            art_summary[art_key]["Category"] = item["Category"]
+
+    art_list = sorted(art_summary.values(), key=lambda x: consol_natural_key(x["Artikel"]))
+
+    # ---------------- TABEL ATAS: REKAP PER ARTIKEL ----------------
+    top_header_row = 4
+    top_headers = ["Artikel", "Category", "Description", "Price", "Sum of QTY", "Total Price"]
+    for c_idx, h_text in enumerate(top_headers, start=1):
+        c = sheet.cell(row=top_header_row, column=c_idx, value=h_text)
+        c.font = white_bold
+        c.fill = header_fill
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = grid_border
+
+    cur_row = top_header_row + 1
+    top_start = cur_row
+    for item in art_list:
+        sheet.cell(row=cur_row, column=1, value=consol_clean_cell(item["Artikel"])).border = grid_border
+        sheet.cell(row=cur_row, column=2, value=consol_clean_cell(item["Category"])).border = grid_border
+        sheet.cell(row=cur_row, column=3, value=consol_clean_cell(item["Description"])).border = grid_border
+
+        c_price = sheet.cell(row=cur_row, column=4, value=item["Price"])
+        c_price.number_format = "#,##0"
+        c_price.border = grid_border
+
+        c_qty = sheet.cell(row=cur_row, column=5, value=consol_number(item["Qty"]))
+        c_qty.number_format = "#,##0"
+        c_qty.border = grid_border
+
+        c_tot = sheet.cell(row=cur_row, column=6, value=f"=D{cur_row}*E{cur_row}")
+        c_tot.number_format = "#,##0"
+        c_tot.border = grid_border
+
+        cur_row += 1
+
+    top_end = cur_row - 1
+    # Grand Total Tabel Atas
+    for c_idx in range(1, 7):
+        c = sheet.cell(row=cur_row, column=c_idx)
+        c.font = bold_font
+        c.fill = total_fill
+        c.border = total_border
+
+    sheet.cell(row=cur_row, column=1, value="Grand Total")
+    if top_end >= top_start:
+        c_gt_qty = sheet.cell(row=cur_row, column=5, value=f"=SUM(E{top_start}:E{top_end})")
+        c_gt_tot = sheet.cell(row=cur_row, column=6, value=f"=SUM(F{top_start}:F{top_end})")
+    else:
+        c_gt_qty = sheet.cell(row=cur_row, column=5, value=0)
+        c_gt_tot = sheet.cell(row=cur_row, column=6, value=0)
+    c_gt_qty.number_format = "#,##0"
+    c_gt_tot.number_format = "#,##0"
+
+    # ---------------- TABEL BAWAH: DETAIL PER BARCODE ----------------
+    cur_row += 3
+    sheet.cell(row=cur_row, column=1, value="Detail").font = bold_font
+
+    cur_row += 1
+    bot_header_row = cur_row
+    bot_headers = ["Barcode", "Artikel", "SKUName", "Category", "Description", "Price", "Sum of QTY", "Total Price"]
+    for c_idx, h_text in enumerate(bot_headers, start=1):
+        c = sheet.cell(row=bot_header_row, column=c_idx, value=h_text)
+        c.font = white_bold
+        c.fill = header_fill
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = grid_border
+
+    cur_row += 1
+    bot_start = cur_row
+    for item in detail_rows:
+        sheet.cell(row=cur_row, column=1, value=consol_clean_cell(item["Barcode"])).border = grid_border
+        sheet.cell(row=cur_row, column=2, value=consol_clean_cell(item["Artikel"])).border = grid_border
+        sheet.cell(row=cur_row, column=3, value=consol_clean_cell(item["SKUName"])).border = grid_border
+        sheet.cell(row=cur_row, column=4, value=consol_clean_cell(item["Category"])).border = grid_border
+        sheet.cell(row=cur_row, column=5, value=consol_clean_cell(item["Description"])).border = grid_border
+
+        c_price = sheet.cell(row=cur_row, column=6, value=item["Price"])
+        c_price.number_format = "#,##0"
+        c_price.border = grid_border
+
+        c_qty = sheet.cell(row=cur_row, column=7, value=item["Qty"])
+        c_qty.number_format = "#,##0"
+        c_qty.border = grid_border
+
+        c_tot = sheet.cell(row=cur_row, column=8, value=f"=F{cur_row}*G{cur_row}")
+        c_tot.number_format = "#,##0"
+        c_tot.border = grid_border
+
+        cur_row += 1
+
+    bot_end = cur_row - 1
+    # Grand Total Tabel Bawah
+    for c_idx in range(1, 9):
+        c = sheet.cell(row=cur_row, column=c_idx)
+        c.font = bold_font
+        c.fill = total_fill
+        c.border = total_border
+
+    sheet.cell(row=cur_row, column=1, value="Grand Total")
+    if bot_end >= bot_start:
+        c_b_qty = sheet.cell(row=cur_row, column=7, value=f"=SUM(G{bot_start}:G{bot_end})")
+        c_b_tot = sheet.cell(row=cur_row, column=8, value=f"=SUM(H{bot_start}:H{bot_end})")
+    else:
+        c_b_qty = sheet.cell(row=cur_row, column=7, value=0)
+        c_b_tot = sheet.cell(row=cur_row, column=8, value=0)
+    c_b_qty.number_format = "#,##0"
+    c_b_tot.number_format = "#,##0"
+
+    # Lebar kolom rapi
+    col_widths = {
+        "A": 20,
+        "B": 24,
+        "C": 36,
+        "D": 24,
+        "E": 34,
+        "F": 16,
+        "G": 14,
+        "H": 18,
+    }
+    for col_let, w in col_widths.items():
+        sheet.column_dimensions[col_let].width = w
+
     return sheet
 
 
@@ -8460,15 +8834,18 @@ def consol_build_excel(
     originals=None,
     total_files=1,
     sources=None,
+    meta_map=None,
+    report_date="",
+    report_loc="",
 ):
-    """Excel hasil: sheet PIVOT, REKAP SHEET, (opsional) sheet asli."""
+    """Excel hasil: sheet REPORT (opsional), PIVOT, REKAP SHEET, (opsional) sheet asli."""
 
     workbook = Workbook()
     workbook.remove(workbook.active)
 
     bold = Font(bold=True)
 
-    used_names = {"PIVOT", "REKAP SHEET"}
+    used_names = {"PIVOT", "REKAP SHEET", "REPORT"}
 
     if make_pivot:
         sheet = workbook.create_sheet("PIVOT")
@@ -8589,6 +8966,15 @@ def consol_build_excel(
                     [consol_clean_cell(v) for v in row]
                 )
 
+    if meta_map:
+        consol_write_report_sheet(
+            workbook,
+            pivot_items,
+            meta_map=meta_map,
+            report_date=report_date,
+            report_loc=report_loc,
+        )
+
     buffer = io.BytesIO()
 
     workbook.save(buffer)
@@ -8619,6 +9005,9 @@ def consol_run(
     default_one=True,
     make_pivot=True,
     include_original=False,
+    meta_map=None,
+    report_date="",
+    report_loc="",
 ):
     """Proses semua file lalu siapkan statistik, preview, dan file unduhan."""
 
@@ -8645,8 +9034,6 @@ def consol_run(
         "qty": total_qty,
         "unique": len(pivot_items),
         "errors": processed["errors"],
-        # Data REKAP SHEET lengkap (BARCODE, QTY, RAK / KET, SHEET,
-        # FILE). Dipakai untuk sheet SCAN di hasil Analisa SO.
         "records": records,
         "pivot_preview": pd.DataFrame(
             [
@@ -8665,9 +9052,13 @@ def consol_run(
         "excel": None,
         "csv": None,
         "excel_label": (
-            "Download Hasil Excel (PIVOT + REKAP SHEET)"
-            if make_pivot
-            else "Download Hasil Excel (REKAP SHEET)"
+            "Download Hasil Excel (REPORT + PIVOT + REKAP SHEET)"
+            if meta_map
+            else (
+                "Download Hasil Excel (PIVOT + REKAP SHEET)"
+                if make_pivot
+                else "Download Hasil Excel (REKAP SHEET)"
+            )
         ),
     }
 
@@ -8679,6 +9070,9 @@ def consol_run(
             originals=processed["originals"],
             total_files=len(files),
             sources=processed["sources"],
+            meta_map=meta_map,
+            report_date=report_date,
+            report_loc=report_loc,
         )
 
         result["csv"] = consol_build_csv(records)
@@ -8757,6 +9151,55 @@ def render_consolidator_page():
         ),
     )
 
+    make_report = st.checkbox(
+        "Buat sheet REPORT otomatis (membutuhkan Master SKU .zip)",
+        value=False,
+        key="consol_make_report",
+        help="Centang jika ingin menambahkan sheet REPORT berisi rekap per Artikel dan detail per Barcode lengkap dengan Category Name dan Price (HJ).",
+    )
+
+    consol_date = datetime.now().strftime("%Y-%m-%d")
+    consol_loc = ""
+    _active_meta_map = None
+
+    if make_report:
+        col_r1, col_r2 = st.columns(2)
+        with col_r1:
+            consol_date = st.text_input(
+                "Tanggal Report (untuk sheet REPORT)",
+                value=datetime.now().strftime("%Y-%m-%d"),
+                key="consol_report_date",
+            )
+        with col_r2:
+            consol_loc = st.text_input(
+                "Kode Lokasi / Loc (untuk sheet REPORT)",
+                value="",
+                placeholder="Contoh: HGU / HWR0019",
+                key="consol_report_loc",
+            )
+
+        consol_zip = st.file_uploader(
+            "🗂️ Upload Master SKU (.zip)",
+            type=["zip"],
+            key="consol_sku_zip",
+            help="Upload file .zip Master Data berisi kolom Barcode, SKU, Category, Description, dan HJ.",
+        )
+        if consol_zip is not None:
+            _cz_sig = f"{consol_zip.name}_{consol_zip.size}"
+            if st.session_state.get("sku_zip_sig") != _cz_sig:
+                with st.spinner("Membaca Master Data SKU dari ZIP..."):
+                    _s_map, _m_map = load_sku_master_zip(consol_zip.getvalue())
+                    st.session_state["sku_master_map"] = _s_map
+                    st.session_state["sku_meta_map"] = _m_map
+                    st.session_state["sku_zip_sig"] = _cz_sig
+
+        _active_meta_map = st.session_state.get("sku_meta_map") or {}
+        if _active_meta_map:
+            st.caption(f"✅ Master SKU aktif ({len(_active_meta_map):,} barcode) — sheet **REPORT** siap dibuat.")
+        else:
+            st.warning("⚠️ Upload file Master SKU (.zip) di atas agar sheet **REPORT** dapat diisi.")
+
+
     st.caption(
         "Setelah mengubah pilihan di atas, klik Proses lagi."
     )
@@ -8792,6 +9235,9 @@ def render_consolidator_page():
                 default_one=default_one,
                 make_pivot=make_pivot,
                 include_original=include_original,
+                meta_map=_active_meta_map,
+                report_date=consol_date,
+                report_loc=consol_loc,
             )
 
         _res = st.session_state["consol_result"]
@@ -8859,37 +9305,41 @@ def render_consolidator_page():
         "Barcode Unik (PIVOT)", consol_format_number(result["unique"])
     )
 
-    tab_pivot, tab_rekap = st.tabs(
-        ["Preview PIVOT", "Preview REKAP SHEET"]
-    )
-
-    with tab_pivot:
-        st.dataframe(
-            result["pivot_preview"],
-            use_container_width=True,
-            hide_index=True,
+    with st.expander(
+        "🔍 Preview Data Hasil Konsolidasi",
+        expanded=False,
+    ):
+        tab_pivot, tab_rekap = st.tabs(
+            ["Preview PIVOT", "Preview REKAP SHEET"]
         )
 
-        if result["unique"] > CONSOL_PREVIEW_ROWS:
-            st.caption(
-                f"Menampilkan {CONSOL_PREVIEW_ROWS} baris pertama dari "
-                f"{consol_format_number(result['unique'])} barcode "
-                "unik. Download Excel untuk data lengkap."
+        with tab_pivot:
+            st.dataframe(
+                result["pivot_preview"],
+                use_container_width=True,
+                hide_index=True,
             )
 
-    with tab_rekap:
-        st.dataframe(
-            result["rekap_preview"],
-            use_container_width=True,
-            hide_index=True,
-        )
+            if result["unique"] > CONSOL_PREVIEW_ROWS:
+                st.caption(
+                    f"Menampilkan {CONSOL_PREVIEW_ROWS} baris pertama dari "
+                    f"{consol_format_number(result['unique'])} barcode "
+                    "unik. Download Excel untuk data lengkap."
+                )
 
-        if result["row_count"] > CONSOL_PREVIEW_ROWS:
-            st.caption(
-                f"Menampilkan {CONSOL_PREVIEW_ROWS} baris pertama dari "
-                f"{consol_format_number(result['row_count'])} baris. "
-                "Download Excel untuk data lengkap."
+        with tab_rekap:
+            st.dataframe(
+                result["rekap_preview"],
+                use_container_width=True,
+                hide_index=True,
             )
+
+            if result["row_count"] > CONSOL_PREVIEW_ROWS:
+                st.caption(
+                    f"Menampilkan {CONSOL_PREVIEW_ROWS} baris pertama dari "
+                    f"{consol_format_number(result['row_count'])} baris. "
+                    "Download Excel untuk data lengkap."
+                )
 
     st.download_button(
         result["excel_label"],
@@ -9035,7 +9485,38 @@ with st.sidebar:
         ),
     )
 
+    _sku_master_map = st.session_state.get("sku_master_map") or {}
+    _sku_meta_map = st.session_state.get("sku_meta_map") or {}
+
+    with st.expander(
+        "🗂️ Master Data SKU (.zip)"
+        + (f" ({len(_sku_master_map):,})" if _sku_master_map else ""),
+        expanded=False,
+    ):
+        sku_zip_file = st.file_uploader(
+            "Upload Master SKU (.zip)",
+            type=["zip"],
+            key="sku_master_zip_uploader",
+            help="Upload file .zip Master Data (berisi .txt / .csv / .xlsx dengan kolom Barcode dan SKU).",
+        )
+
+        if sku_zip_file is not None:
+            _zip_sig = f"{sku_zip_file.name}_{sku_zip_file.size}"
+            if st.session_state.get("sku_zip_sig") != _zip_sig:
+                with st.spinner("Membaca Master Data SKU dari ZIP..."):
+                    _s_map, _m_map = load_sku_master_zip(sku_zip_file.getvalue())
+                    st.session_state["sku_master_map"] = _s_map
+                    st.session_state["sku_meta_map"] = _m_map
+                    st.session_state["sku_zip_sig"] = _zip_sig
+                    _sku_master_map = _s_map
+                    _sku_meta_map = _m_map
+
+        if _sku_master_map:
+            st.caption(f"✅ Master SKU aktif: **{len(_sku_master_map):,}** barcode.")
+
+
     st.markdown("---")
+
 
     report_type = st.radio(
         "Jenis Laporan",
@@ -9356,6 +9837,12 @@ try:
     df = prepare_data(
         df_raw
     )
+
+    # Cocokkan Barcode dengan Master SKU dari file ZIP
+    if _sku_master_map:
+        clean_barcode_key = df["Barcode"].str.strip().str.lstrip("'").str.strip().str.upper()
+        mapped_sku = clean_barcode_key.map(_sku_master_map)
+        df["SKU"] = mapped_sku.fillna(df["SKU"])
 
     # ========================================================
     # KOREKSI CEPAT LANGSUNG DI WEB (MENYATU DENGAN BARIS TOTAL)
