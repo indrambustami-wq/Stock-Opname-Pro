@@ -1153,6 +1153,7 @@ DETAIL_COLUMNS = [
     "HM",
     "Total HM",
     "Remark",
+    "Lokasi Scan",
 ]
 
 
@@ -1797,6 +1798,9 @@ def prepare_data(df):
         .str.strip()
     )
 
+    # Lokasi Scan optional (diisi dari hasil Konsolidasi Excel)
+    if "Lokasi Scan" not in df.columns:
+        df["Lokasi Scan"] = ""
 
     # ========================================================
     # CALCULATIONS
@@ -4155,6 +4159,10 @@ def create_final_excel(
             col_letter["SKU"]
         ].hidden = True
 
+    if "Lokasi Scan" in col_letter:
+        ws.column_dimensions[
+            col_letter["Lokasi Scan"]
+        ].hidden = True
 
     # Gaudi + Sementara: Total HM (di tabel summary dan tabel
     # detail) juga disembunyikan. Kolom NOTE / deduct (di kolom
@@ -9844,6 +9852,27 @@ try:
         mapped_sku = clean_barcode_key.map(_sku_master_map)
         df["SKU"] = mapped_sku.fillna(df["SKU"])
 
+    # Isi Lokasi Scan dari hasil konsolidasi Excel (format: "RAK / KET (QTY)")
+    _consol_records = (st.session_state.get("consol_result") or {}).get("records") or []
+    if _consol_records:
+        _loc_qty = {}
+        for _b, _q, _ket, _sh, _fl, in _consol_records:
+            _b_key = str(_b).strip().lstrip("'").strip().upper()
+            _k_label = str(_ket or _sh or "").strip()
+            if not _b_key or not _k_label:
+                continue
+            _bucket = _loc_qty.setdefault(_b_key, {})
+            _bucket[_k_label] = _bucket.get(_k_label, 0) + consol_number(_q)
+
+        _loc_map = {
+            _bk: ", ".join(f"{_k} ({consol_number(_v)})" for _k, _v in _kv.items())
+            for _bk, _kv in _loc_qty.items()
+        }
+        _clean_bc = df["Barcode"].str.strip().str.lstrip("'").str.strip().str.upper()
+        df["Lokasi Scan"] = _clean_bc.map(_loc_map).fillna("#N/A")
+    else:
+        df["Lokasi Scan"] = "#N/A"
+
     # ========================================================
     # KOREKSI CEPAT LANGSUNG DI WEB (MENYATU DENGAN BARIS TOTAL)
     # ========================================================
@@ -10513,15 +10542,23 @@ try:
         scan_rows=scan_rows,
     )
 
-    file_prefix = (
-        f"{so_stage.upper()}_STOCK_OPNAME_"
-    )
+    _loc_code = str(metadata["Loc"] or "ALL").strip()
+    _loc_init = (LOCATION_INITIALS.get(_loc_code, _loc_code) or "ALL").upper()
+    _tgl_so_clean = format_tanggal_short(metadata["Date"]) or timestamp
 
-    output_filename = (
-        f"{file_prefix}"
-        f"{safe_loc}_"
-        f"{timestamp}.xlsx"
-    )
+    if so_stage == "Final":
+        _raw_excel_name = f"FINAL ANALISA SO IC {_loc_init} {_tgl_so_clean}"
+    elif so_stage == "Sementara":
+        _raw_excel_name = f"ANALISA SEMENTARA SO IC {_loc_init} {_tgl_so_clean}"
+    else:
+        _raw_excel_name = f"ANALISA SO MANDIRI {_loc_init} {_tgl_so_clean}"
+
+    output_filename = re.sub(
+        r'[\\/*?:"<>|]+',
+        "_",
+        _raw_excel_name,
+    ).strip() + ".xlsx"
+
 
 except Exception as exc:
 
