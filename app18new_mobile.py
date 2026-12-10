@@ -8614,6 +8614,22 @@ def consol_write_rekap_pivots(sheet, records, start_col=7):
     )
     sheet.column_dimensions[get_column_letter(col_i)].width = 14
 
+def consol_write_upload_sheet(workbook, pivot_items, title="UPLOAD"):
+    """
+    Sheet UPLOAD polos: langsung baris data Barcode & QTY
+    tanpa header dan tanpa baris Grand Total (siap upload ke POS).
+    """
+    sheet = workbook.create_sheet(title)
+
+    for barcode, total in pivot_items:
+        sheet.append(
+            [consol_clean_cell(barcode), consol_number(total)]
+        )
+
+    sheet.column_dimensions["A"].width = 24
+    sheet.column_dimensions["B"].width = 16
+
+    return sheet
 
 def consol_write_scan_sheet(workbook, records, title="SCAN"):
     sheet = workbook.create_sheet(title)
@@ -8853,9 +8869,11 @@ def consol_build_excel(
 
     bold = Font(bold=True)
 
-    used_names = {"PIVOT", "REKAP SHEET", "REPORT"}
+    used_names = {"PIVOT", "REKAP SHEET", "REPORT", "UPLOAD"}
 
     if make_pivot:
+        consol_write_upload_sheet(workbook, pivot_items, title="UPLOAD")
+        
         sheet = workbook.create_sheet("PIVOT")
 
         sheet.append(["Row Labels", "Sum of QTY"])
@@ -9159,6 +9177,27 @@ def render_consolidator_page():
         ),
     )
 
+    c_type, c_loc, c_date = st.columns([1.2, 1, 1])
+    with c_type:
+        consol_so_mode = st.selectbox(
+            "Jenis SO (untuk Nama File)",
+            ["SO IC", "SO MANDIRI"],
+            key="consol_so_mode",
+        )
+    with c_loc:
+        consol_loc = st.text_input(
+            "Kode Lokasi / Initial",
+            value="",
+            placeholder="Contoh: HWR0059 / HTR",
+            key="consol_report_loc",
+        ).strip()
+    with c_date:
+        consol_date = st.text_input(
+            "Tanggal SO",
+            value=datetime.now().strftime("%Y-%m-%d"),
+            key="consol_report_date",
+        ).strip()
+
     make_report = st.checkbox(
         "Buat sheet REPORT otomatis (membutuhkan Master SKU .zip)",
         value=False,
@@ -9166,29 +9205,11 @@ def render_consolidator_page():
         help="Centang jika ingin menambahkan sheet REPORT berisi rekap per Artikel dan detail per Barcode lengkap dengan Category Name dan Price (HJ).",
     )
 
-    consol_date = datetime.now().strftime("%Y-%m-%d")
-    consol_loc = ""
     _active_meta_map = None
-
     if make_report:
-        col_r1, col_r2 = st.columns(2)
-        with col_r1:
-            consol_date = st.text_input(
-                "Tanggal Report (untuk sheet REPORT)",
-                value=datetime.now().strftime("%Y-%m-%d"),
-                key="consol_report_date",
-            )
-        with col_r2:
-            consol_loc = st.text_input(
-                "Kode Lokasi / Loc (untuk sheet REPORT)",
-                value="",
-                placeholder="Contoh: HGU / HWR0019",
-                key="consol_report_loc",
-            )
-
         consol_zip = st.file_uploader(
             "🗂️ Upload Master SKU (.zip)",
-            type=["zip"],
+            type=None,
             key="consol_sku_zip",
             help="Upload file .zip Master Data berisi kolom Barcode, SKU, Category, Description, dan HJ.",
         )
@@ -9206,7 +9227,6 @@ def render_consolidator_page():
             st.caption(f"✅ Master SKU aktif ({len(_active_meta_map):,} barcode) — sheet **REPORT** siap dibuat.")
         else:
             st.warning("⚠️ Upload file Master SKU (.zip) di atas agar sheet **REPORT** dapat diisi.")
-
 
     st.caption(
         "Setelah mengubah pilihan di atas, klik Proses lagi."
@@ -9349,10 +9369,20 @@ def render_consolidator_page():
                     "Download Excel untuk data lengkap."
                 )
 
+    # Susun nama file: UPLOAD SO IC HTR 9 DES 2026.xlsx / UPLOAD SO MANDIRI HTR 9 DES 2026.xlsx
+    _loc_raw = consol_loc.upper()
+    _loc_init = (LOCATION_INITIALS.get(_loc_raw, _loc_raw) or "ALL").upper()
+    _tgl_short = format_tanggal_short(consol_date).lstrip("0").upper() or datetime.now().strftime("%d %b %Y").lstrip("0").upper()
+    _consol_filename = re.sub(
+        r'[\\/*?:"<>|]+',
+        "_",
+        f"UPLOAD {consol_so_mode} {_loc_init} {_tgl_short}",
+    ).strip() + ".xlsx"
+
     st.download_button(
-        result["excel_label"],
+        f"⬇️ Download {_consol_filename}",
         data=result["excel"],
-        file_name=CONSOL_EXCEL_NAME,
+        file_name=_consol_filename,
         mime=(
             "application/vnd.openxmlformats-officedocument."
             "spreadsheetml.sheet"
@@ -9503,7 +9533,7 @@ with st.sidebar:
     ):
         sku_zip_file = st.file_uploader(
             "Upload Master SKU (.zip)",
-            type=["zip"],
+            type=None,
             key="sku_master_zip_uploader",
             help="Upload file .zip Master Data (berisi .txt / .csv / .xlsx dengan kolom Barcode dan SKU).",
         )
