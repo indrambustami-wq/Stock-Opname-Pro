@@ -9209,7 +9209,7 @@ def render_consolidator_page():
     if make_report:
         consol_zip = st.file_uploader(
             "🗂️ Upload Master SKU (.zip)",
-            type=None,
+            type=["zip"],
             key="consol_sku_zip",
             help="Upload file .zip Master Data berisi kolom Barcode, SKU, Category, Description, dan HJ.",
         )
@@ -9533,7 +9533,7 @@ with st.sidebar:
     ):
         sku_zip_file = st.file_uploader(
             "Upload Master SKU (.zip)",
-            type=None,
+            type=["zip"],
             key="sku_master_zip_uploader",
             help="Upload file .zip Master Data (berisi .txt / .csv / .xlsx dengan kolom Barcode dan SKU).",
         )
