@@ -1214,6 +1214,80 @@ def resolve_category_name(raw_cat):
         return SKU_CATEGORY_NAMES[prefix]
     return code
 
+def load_prev_so_remarks(file_bytes, filename):
+    """
+    Membaca file Excel/CSV laporan analisa SO sebelumnya,
+    mengambil tanggal SO sebelumnya untuk nama header (mis. 'SO Mandiri 2 Nov 2026'),
+    dan mengembalikan (header_label, {BARCODE_UPPER: remark_text}).
+    """
+    ext = os.path.splitext(filename)[1].lower()
+    if ext == ".csv":
+        df_prev = read_csv_auto(file_bytes)
+        df_prev = map_standard_columns(df_prev)
+        raw_date = ""
+        if "Date" in df_prev.columns and len(df_prev):
+            raw_date = str(df_prev["Date"].dropna().iloc[0]).strip()
+        tgl_short = format_tanggal_short(raw_date).lstrip("0") or "Sebelumnya"
+        header_label = f"SO Mandiri {tgl_short}"
+        remark_map = {}
+        if "Barcode" in df_prev.columns and "Remark" in df_prev.columns:
+            for b, r in zip(df_prev["Barcode"], df_prev["Remark"]):
+                b_key = str(b).strip().lstrip("'").strip().upper()
+                r_val = "" if pd.isna(r) else str(r).strip()
+                if b_key and b_key != "NAN" and r_val:
+                    remark_map[b_key] = r_val
+        return header_label, remark_map
+
+    eng = "xlrd" if ext == ".xls" else "openpyxl"
+    wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+    raw_date = ""
+    remark_map = {}
+
+    try:
+        # Prioritaskan sheet bernama "UPDATE" (case-insensitive);
+        # jika tidak ada, ambil sheet paling depan (index 0).
+        target_ws = next(
+            (s for s in wb.worksheets if s.title.strip().upper() == "UPDATE"),
+            wb.worksheets[0] if wb.worksheets else None,
+        )
+
+        if target_ws is not None:
+            rows = [list(r) for r in target_ws.iter_rows(values_only=True)]
+
+            # Cek Tanggal SO di metadata baris 1-6 (kolom A-C)
+            for r in rows[:6]:
+                if len(r) >= 2 and r[0] and "tanggal" in str(r[0]).lower():
+                    raw_date = str(r[1]).strip()
+                    break
+
+            # Scan setiap tabel kategori pada sheet terpilih untuk mencari header Barcode & Remark
+            bc_idx = None
+            rem_idx = None
+            for r in rows:
+                cells = [str(c).strip() if c is not None else "" for c in r]
+                lower_cells = [c.lower() for c in cells]
+
+                if "barcode" in lower_cells and "remark" in lower_cells:
+                    bc_idx = lower_cells.index("barcode")
+                    rem_idx = lower_cells.index("remark")
+                    continue
+
+                if bc_idx is not None and rem_idx is not None:
+                    if not cells or cells[0].upper() in ("SUBTOTAL", "") or cells[0].upper().startswith("KATEGORI:"):
+                        bc_idx = None
+                        rem_idx = None
+                        continue
+
+                    b_val = cells[bc_idx].lstrip("'").strip() if bc_idx < len(cells) else ""
+                    r_val = cells[rem_idx].strip() if rem_idx < len(cells) else ""
+                    if b_val and b_val.lower() != "barcode":
+                        remark_map[b_val.upper()] = r_val
+
+    finally:
+        wb.close()
+
+    tgl_short = format_tanggal_short(raw_date).lstrip("0") or "Sebelumnya"
+    return f"SO Mandiri {tgl_short}", remark_map
 
 def load_sku_master_zip(zip_bytes):
     """
@@ -2619,7 +2693,7 @@ def style_detail_header(
         is_hm = header in [
             "HM",
             "Total HM",
-        ]
+        ] or str(header).startswith("SO Mandiri")
 
         cell.fill = PatternFill(
             "solid",
@@ -2723,6 +2797,7 @@ def create_final_excel(
     report_stage=None,
     categories=None,
     scan_rows=None,
+    prev_so_col=None,
 ):
     """
     Membuat workbook FINAL.
@@ -2764,6 +2839,18 @@ def create_final_excel(
             )
         ]
     )
+
+    if prev_so_col and prev_so_col in df.columns:
+        rem_pos = detail_columns.index("Remark") + 1
+        extra_compare_cols = [prev_so_col]
+        if report_stage == "Mandiri":
+            extra_compare_cols.append("Feedback")
+
+        detail_columns = (
+            detail_columns[:rem_pos]
+            + extra_compare_cols
+            + detail_columns[rem_pos:]
+        )
 
     if report_stage is None:
         report_stage = "Final" if include_hm else "Mandiri"
@@ -2851,6 +2938,10 @@ def create_final_excel(
         vertical="center"
     )
 
+    raw_upload_date = metadata.get("UploadDate") or metadata.get("Date", "")
+    so_date_plus_one = metadata.get("Date", "")
+
+
     metadata_fields = [
         (
             "Lokasi / Loc",
@@ -2859,8 +2950,12 @@ def create_final_excel(
             ),
         ),
         (
+            "Tanggal Upload",
+            format_tanggal_short(raw_upload_date),
+        ),
+        (
             "Tanggal SO",
-            format_tanggal_short(metadata["Date"]),
+            format_tanggal_short(so_date_plus_one),
         ),
         ("No. Opname", metadata["OpnameNo"]),
     ]
@@ -4314,6 +4409,23 @@ def format_tanggal_id(value):
         f"{parsed.year}"
     )
 
+def add_one_day_date(value):
+    """Majukan tanggal 1 hari (+1 hari), mis. '2026-12-09' -> '2026-12-10'."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+
+    year_first = bool(re.match(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", text))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        parsed = pd.to_datetime(text, dayfirst=not year_first, errors="coerce")
+        if pd.isna(parsed):
+            parsed = pd.to_datetime(text, errors="coerce")
+
+    if pd.isna(parsed):
+        return text
+
+    return (parsed + timedelta(days=1)).strftime("%Y-%m-%d")
 
 def format_tanggal_short(value):
     """
@@ -9552,6 +9664,38 @@ with st.sidebar:
         if _sku_master_map:
             st.caption(f"✅ Master SKU aktif: **{len(_sku_master_map):,}** barcode.")
 
+    _prev_so_label = st.session_state.get("prev_so_label") or ""
+    _prev_so_map = st.session_state.get("prev_so_map") or {}
+
+    with st.expander(
+        "📂 Compare SO Sebelumnya"
+        + (f" ({_prev_so_label})" if _prev_so_label else ""),
+        expanded=False,
+    ):
+        prev_so_file = st.file_uploader(
+            "Upload File Analisa SO Sebelumnya (.xlsx / .csv)",
+            type=None,
+            key="prev_so_uploader",
+            help="Upload file Excel laporan analisa SO periode sebelumnya untuk mengambil keterangan Remark sebagai pembanding.",
+        )
+
+        if prev_so_file is not None:
+            _pso_sig = f"{prev_so_file.name}_{prev_so_file.size}"
+            if st.session_state.get("prev_so_sig") != _pso_sig:
+                with st.spinner("Membaca Remark SO sebelumnya..."):
+                    _lbl, _pmap = load_prev_so_remarks(prev_so_file.getvalue(), prev_so_file.name)
+                    st.session_state["prev_so_label"] = _lbl
+                    st.session_state["prev_so_map"] = _pmap
+                    st.session_state["prev_so_sig"] = _pso_sig
+                    _prev_so_label = _lbl
+                    _prev_so_map = _pmap
+
+        if _prev_so_map:
+            st.caption(f"✅ Data pembanding aktif: **{_prev_so_label}** ({len(_prev_so_map):,} barcode).")
+            if st.button("🗑️ Hapus Data Pembanding", key="clear_prev_so", use_container_width=True):
+                for _k in ("prev_so_label", "prev_so_map", "prev_so_sig"):
+                    st.session_state.pop(_k, None)
+                st.rerun()
 
     st.markdown("---")
 
@@ -9882,6 +10026,14 @@ try:
         mapped_sku = clean_barcode_key.map(_sku_master_map)
         df["SKU"] = mapped_sku.fillna(df["SKU"])
 
+    # Cocokkan Remark dari SO sebelumnya (jika di-upload)
+    prev_so_col_name = None
+    if _prev_so_map and _prev_so_label:
+        prev_so_col_name = _prev_so_label
+        _bc_prev = df["Barcode"].str.strip().str.lstrip("'").str.strip().str.upper()
+        df[prev_so_col_name] = _bc_prev.map(_prev_so_map).fillna("-")
+        df["Feedback"] = ""
+
     # Isi Lokasi Scan dari hasil konsolidasi Excel (format: "RAK / KET (QTY)")
     _consol_records = (st.session_state.get("consol_result") or {}).get("records") or []
     if _consol_records:
@@ -10038,6 +10190,8 @@ try:
     metadata = get_metadata(
         df
     )
+    metadata["UploadDate"] = metadata.get("Date", "")
+    metadata["Date"] = add_one_day_date(metadata["UploadDate"])
 
     if hm_missing and is_final:
         st.warning(
@@ -10138,6 +10292,7 @@ if st.session_state.get("hist_last_upload") != _upload_sig:
 metadata_line = (
     "📌 Metadata Laporan: "
     f"Lokasi {format_location_label(metadata['Loc']) or '-'} | "
+    f"Tgl Upload {format_tanggal_short(metadata.get('UploadDate')) or '-'} | "
     f"Tanggal SO {format_tanggal_short(metadata['Date']) or '-'} | "
     f"No. Opname {metadata['OpnameNo'] or '-'}"
 )
@@ -10570,6 +10725,7 @@ try:
         report_stage=so_stage,
         categories=categories,
         scan_rows=scan_rows,
+        prev_so_col=prev_so_col_name,
     )
 
     _loc_code = str(metadata["Loc"] or "ALL").strip()
