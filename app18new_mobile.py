@@ -1216,75 +1216,105 @@ def resolve_category_name(raw_cat):
 
 def load_prev_so_remarks(file_bytes, filename):
     """
-    Membaca file Excel/CSV laporan analisa SO sebelumnya,
+    Membaca file Excel (.xlsx / .xls / HTML-xls) atau CSV laporan analisa SO sebelumnya,
     mengambil tanggal SO sebelumnya untuk nama header (mis. 'SO Mandiri 2 Nov 2026'),
     dan mengembalikan (header_label, {BARCODE_UPPER: remark_text}).
     """
     ext = os.path.splitext(filename)[1].lower()
+    raw_date = ""
+    remark_map = {}
+
+    def _parse_rows_grid(rows):
+        nonlocal raw_date
+        for r in rows[:6]:
+            if len(r) >= 2 and r[0] and "tanggal" in str(r[0]).lower():
+                raw_date = str(r[1]).strip()
+                break
+
+        bc_idx = None
+        rem_idx = None
+        for r in rows:
+            cells = [str(c).strip() if pd.notna(c) and c is not None else "" for c in r]
+            lower_cells = [c.lower() for c in cells]
+
+            if "barcode" in lower_cells and "remark" in lower_cells:
+                bc_idx = lower_cells.index("barcode")
+                rem_idx = lower_cells.index("remark")
+                continue
+
+            if bc_idx is not None and rem_idx is not None:
+                if not cells or cells[0].upper() in ("SUBTOTAL", "") or cells[0].upper().startswith("KATEGORI:"):
+                    bc_idx = None
+                    rem_idx = None
+                    continue
+
+                b_val = cells[bc_idx].lstrip("'").strip() if bc_idx < len(cells) else ""
+                r_val = cells[rem_idx].strip() if rem_idx < len(cells) else ""
+                if b_val and b_val.lower() != "barcode":
+                    remark_map[b_val.upper()] = r_val
+
     if ext == ".csv":
         df_prev = read_csv_auto(file_bytes)
         df_prev = map_standard_columns(df_prev)
-        raw_date = ""
         if "Date" in df_prev.columns and len(df_prev):
             raw_date = str(df_prev["Date"].dropna().iloc[0]).strip()
-        tgl_short = format_tanggal_short(raw_date).lstrip("0") or "Sebelumnya"
-        header_label = f"SO Mandiri {tgl_short}"
-        remark_map = {}
         if "Barcode" in df_prev.columns and "Remark" in df_prev.columns:
             for b, r in zip(df_prev["Barcode"], df_prev["Remark"]):
                 b_key = str(b).strip().lstrip("'").strip().upper()
                 r_val = "" if pd.isna(r) else str(r).strip()
                 if b_key and b_key != "NAN" and r_val:
                     remark_map[b_key] = r_val
-        return header_label, remark_map
+        tgl_short = format_tanggal_short(raw_date).lstrip("0") or "Sebelumnya"
+        return f"SO Mandiri {tgl_short}", remark_map
 
-    eng = "xlrd" if ext == ".xls" else "openpyxl"
-    wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
-    raw_date = ""
-    remark_map = {}
-
+    # 1. Coba buka sebagai .xlsx modern (openpyxl)
+    parsed_ok = False
     try:
-        # Prioritaskan sheet bernama "UPDATE" (case-insensitive);
-        # jika tidak ada, ambil sheet paling depan (index 0).
-        target_ws = next(
-            (s for s in wb.worksheets if s.title.strip().upper() == "UPDATE"),
-            wb.worksheets[0] if wb.worksheets else None,
+        wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        try:
+            target_ws = next(
+                (s for s in wb.worksheets if s.title.strip().upper() == "UPDATE"),
+                wb.worksheets[0] if wb.worksheets else None,
+            )
+            if target_ws is not None:
+                rows = [list(r) for r in target_ws.iter_rows(values_only=True)]
+                _parse_rows_grid(rows)
+                parsed_ok = True
+        finally:
+            wb.close()
+    except Exception:
+        parsed_ok = False
+
+    # 2. Cadangan: coba buka sebagai .xls lama (xlrd)
+    if not parsed_ok:
+        try:
+            xls = pd.ExcelFile(io.BytesIO(file_bytes), engine="xlrd")
+            target_sheet = next(
+                (s for s in xls.sheet_names if s.strip().upper() == "UPDATE"),
+                xls.sheet_names[0] if xls.sheet_names else None,
+            )
+            if target_sheet is not None:
+                raw_df = pd.read_excel(xls, sheet_name=target_sheet, header=None, dtype=str)
+                _parse_rows_grid(raw_df.values.tolist())
+                parsed_ok = True
+        except Exception:
+            parsed_ok = False
+
+    # 3. Cadangan terakhir: coba baca sebagai HTML table / TSV (.xls ekspor web)
+    if not parsed_ok:
+        try:
+            tables = pd.read_html(io.BytesIO(file_bytes))
+            for tbl in tables:
+                _parse_rows_grid(tbl.astype(str).values.tolist())
+            if remark_map:
+                parsed_ok = True
+        except Exception:
+            pass
+
+    if not parsed_ok and not remark_map:
+        raise ValueError(
+            f"Format file '{filename}' tidak dikenali. Pastikan file berformat .xlsx, .xls, atau .csv yang valid."
         )
-
-        if target_ws is not None:
-            rows = [list(r) for r in target_ws.iter_rows(values_only=True)]
-
-            # Cek Tanggal SO di metadata baris 1-6 (kolom A-C)
-            for r in rows[:6]:
-                if len(r) >= 2 and r[0] and "tanggal" in str(r[0]).lower():
-                    raw_date = str(r[1]).strip()
-                    break
-
-            # Scan setiap tabel kategori pada sheet terpilih untuk mencari header Barcode & Remark
-            bc_idx = None
-            rem_idx = None
-            for r in rows:
-                cells = [str(c).strip() if c is not None else "" for c in r]
-                lower_cells = [c.lower() for c in cells]
-
-                if "barcode" in lower_cells and "remark" in lower_cells:
-                    bc_idx = lower_cells.index("barcode")
-                    rem_idx = lower_cells.index("remark")
-                    continue
-
-                if bc_idx is not None and rem_idx is not None:
-                    if not cells or cells[0].upper() in ("SUBTOTAL", "") or cells[0].upper().startswith("KATEGORI:"):
-                        bc_idx = None
-                        rem_idx = None
-                        continue
-
-                    b_val = cells[bc_idx].lstrip("'").strip() if bc_idx < len(cells) else ""
-                    r_val = cells[rem_idx].strip() if rem_idx < len(cells) else ""
-                    if b_val and b_val.lower() != "barcode":
-                        remark_map[b_val.upper()] = r_val
-
-    finally:
-        wb.close()
 
     tgl_short = format_tanggal_short(raw_date).lstrip("0") or "Sebelumnya"
     return f"SO Mandiri {tgl_short}", remark_map
