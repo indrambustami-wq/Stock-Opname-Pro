@@ -1216,20 +1216,29 @@ def resolve_category_name(raw_cat):
 
 def load_prev_so_remarks(file_bytes, filename):
     """
-    Membaca file Excel (.xlsx / .xls / HTML-xls) atau CSV laporan analisa SO sebelumnya,
-    mengambil tanggal SO sebelumnya untuk nama header (mis. 'SO Mandiri 2 Nov 2026'),
-    dan mengembalikan (header_label, {BARCODE_UPPER: remark_text}).
+    Membaca file Excel (.xlsx / .xls / XML-Spreadsheet / HTML-xls) atau CSV
+    laporan analisa SO sebelumnya, mengambil tanggal SO sebelumnya untuk nama
+    header (mis. 'SO Mandiri 2 Nov 2026'), dan mengembalikan
+    (header_label, {BARCODE_UPPER: remark_text}).
     """
+    from html.parser import HTMLParser
+    import xml.etree.ElementTree as ET
+
     ext = os.path.splitext(filename)[1].lower()
     raw_date = ""
     remark_map = {}
 
     def _parse_rows_grid(rows):
         nonlocal raw_date
-        for r in rows[:6]:
+        for r in rows[:8]:
             if len(r) >= 2 and r[0] and "tanggal" in str(r[0]).lower():
-                raw_date = str(r[1]).strip()
-                break
+                for cell_v in r[1:]:
+                    val_s = str(cell_v).strip() if cell_v is not None else ""
+                    if val_s and val_s.lower() != "nan":
+                        raw_date = val_s
+                        break
+                if raw_date:
+                    break
 
         bc_idx = None
         rem_idx = None
@@ -1267,8 +1276,9 @@ def load_prev_so_remarks(file_bytes, filename):
         tgl_short = format_tanggal_short(raw_date).lstrip("0") or "Sebelumnya"
         return f"SO Mandiri {tgl_short}", remark_map
 
-    # 1. Coba buka sebagai .xlsx modern (openpyxl)
     parsed_ok = False
+
+    # 1. Coba buka sebagai .xlsx modern (openpyxl)
     try:
         wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
         try:
@@ -1285,7 +1295,7 @@ def load_prev_so_remarks(file_bytes, filename):
     except Exception:
         parsed_ok = False
 
-    # 2. Cadangan: coba buka sebagai .xls lama (xlrd)
+    # 2. Cadangan: coba buka sebagai .xls biner (xlrd)
     if not parsed_ok:
         try:
             xls = pd.ExcelFile(io.BytesIO(file_bytes), engine="xlrd")
@@ -1300,21 +1310,96 @@ def load_prev_so_remarks(file_bytes, filename):
         except Exception:
             parsed_ok = False
 
-    # 3. Cadangan terakhir: coba baca sebagai HTML table / TSV (.xls ekspor web)
+    # 3. Cadangan: XML Spreadsheet 2003 (.xls ekspor XML)
     if not parsed_ok:
         try:
-            tables = pd.read_html(io.BytesIO(file_bytes))
-            for tbl in tables:
-                _parse_rows_grid(tbl.astype(str).values.tolist())
-            if remark_map:
-                parsed_ok = True
+            root = ET.fromstring(file_bytes)
+            ns = {"ss": "urn:schemas-microsoft-com:office:spreadsheet"}
+            worksheets = root.findall(".//ss:Worksheet", ns) or root.findall(".//{*}Worksheet")
+            if worksheets:
+                target_ws = next(
+                    (
+                        ws for ws in worksheets
+                        if (ws.attrib.get("{urn:schemas-microsoft-com:office:spreadsheet}Name") or ws.attrib.get("Name") or "").strip().upper() == "UPDATE"
+                    ),
+                    worksheets[0],
+                )
+                grid = []
+                for row_el in target_ws.findall(".//{*}Row"):
+                    row_vals = []
+                    for cell_el in row_el.findall("{*}Cell"):
+                        idx_attr = cell_el.attrib.get("{urn:schemas-microsoft-com:office:spreadsheet}Index") or cell_el.attrib.get("Index")
+                        if idx_attr and idx_attr.isdigit():
+                            target_idx = int(idx_attr) - 1
+                            while len(row_vals) < target_idx:
+                                row_vals.append("")
+                        data_el = cell_el.find("{*}Data")
+                        row_vals.append(data_el.text if data_el is not None and data_el.text is not None else "")
+                    grid.append(row_vals)
+                _parse_rows_grid(grid)
+                if remark_map:
+                    parsed_ok = True
+        except Exception:
+            pass
+
+    # 4. Cadangan: HTML Table (.xls ekspor HTML) pakai html.parser bawaan
+    if not parsed_ok:
+        try:
+            class _TableParser(HTMLParser):
+                def __init__(self):
+                    super().__init__()
+                    self.in_cell = False
+                    self.rows = []
+                    self.cur_row = []
+                    self.cur_text = []
+
+                def handle_starttag(self, tag, attrs):
+                    if tag in ("td", "th"):
+                        self.in_cell = True
+                        self.cur_text = []
+                    elif tag == "tr":
+                        self.cur_row = []
+
+                def handle_endtag(self, tag):
+                    if tag in ("td", "th") and self.in_cell:
+                        self.in_cell = False
+                        self.cur_row.append("".join(self.cur_text).strip())
+                    elif tag == "tr" and self.cur_row:
+                        self.rows.append(self.cur_row)
+
+                def handle_data(self, data):
+                    if self.in_cell:
+                        self.cur_text.append(data)
+
+            text_body = file_bytes.decode("utf-8-sig", errors="ignore")
+            parser = _TableParser()
+            parser.feed(text_body)
+            if parser.rows:
+                _parse_rows_grid(parser.rows)
+                if remark_map:
+                    parsed_ok = True
+        except Exception:
+            pass
+
+    # 5. Cadangan terakhir: teks Tab/Titik-koma/Koma
+    if not parsed_ok:
+        try:
+            text_body = file_bytes.decode("utf-8-sig", errors="ignore")
+            lines = text_body.splitlines()
+            if lines:
+                sep = "\t" if "\t" in lines[0] else (";" if ";" in lines[0] else ",")
+                grid = [line.split(sep) for line in lines]
+                _parse_rows_grid(grid)
+                if remark_map:
+                    parsed_ok = True
         except Exception:
             pass
 
     if not parsed_ok and not remark_map:
-        raise ValueError(
-            f"Format file '{filename}' tidak dikenali. Pastikan file berformat .xlsx, .xls, atau .csv yang valid."
+        st.error(
+            f"⚠️ File '{filename}' tidak dapat dibaca. Pastikan file memiliki kolom 'Barcode' dan 'Remark' pada sheet 'UPDATE' atau sheet pertama."
         )
+        return "SO Mandiri Sebelumnya", {}
 
     tgl_short = format_tanggal_short(raw_date).lstrip("0") or "Sebelumnya"
     return f"SO Mandiri {tgl_short}", remark_map
@@ -9574,6 +9659,7 @@ with st.sidebar:
     _menu_options = [
         "📊 Analisa Stock Opname",
         "🧮 Konsolidasi Excel",
+        "📦 Stock Report Generator",
     ]
 
     if st.session_state.auth_role == "admin":
@@ -9612,6 +9698,374 @@ if (
         _render_admin_panel()
         st.markdown("---")
 
+# ---- STOCK REPORT GENERATOR: MULAI ----
+
+def _load_stock_report_df(file_bytes, filename):
+    """Membaca file .zip (.txt/.csv/.xlsx) atau .xlsx/.xls/.csv untuk Stock Summary Report."""
+    ext = os.path.splitext(filename)[1].lower()
+    use_cols_norm = {
+        "storeinitial", "area", "barcode", "sku", "description",
+        "kategory", "category", "artikel", "qtyavailable", "qtyopen",
+        "totalhmavailable", "totalhjavailable", "waktutarik",
+    }
+
+    def _read_tabular_bytes(raw_b, inner_ext):
+        if inner_ext in (".txt", ".csv"):
+            first_line = raw_b[:4096].decode("utf-8-sig", errors="ignore").splitlines()[0]
+            sep = "\t" if "\t" in first_line else (";" if ";" in first_line else ("|" if "|" in first_line else ","))
+            for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
+                try:
+                    return pd.read_csv(
+                        io.BytesIO(raw_b),
+                        sep=sep,
+                        dtype=str,
+                        encoding=enc,
+                        usecols=lambda c: re.sub(r"[^a-z0-9]", "", str(c).lower()) in use_cols_norm,
+                        on_bad_lines="skip",
+                    )
+                except Exception:
+                    continue
+            return pd.DataFrame()
+        else:
+            eng = "xlrd" if inner_ext == ".xls" else "openpyxl"
+            return pd.read_excel(io.BytesIO(raw_b), engine=eng, dtype=str)
+
+    raw_df = pd.DataFrame()
+    if ext == ".zip":
+        with zipfile.ZipFile(io.BytesIO(file_bytes), "r") as zf:
+            for member in zf.namelist():
+                if member.endswith("/") or "__MACOSX" in member or os.path.basename(member).startswith("~$"):
+                    continue
+                m_ext = os.path.splitext(member)[1].lower()
+                if m_ext in (".txt", ".csv", ".xlsx", ".xls"):
+                    raw_df = _read_tabular_bytes(zf.read(member), m_ext)
+                    if not raw_df.empty:
+                        break
+    else:
+        raw_df = _read_tabular_bytes(file_bytes, ext)
+
+    if raw_df.empty:
+        return raw_df
+
+    col_map = {}
+    for c in raw_df.columns:
+        n = re.sub(r"[^a-z0-9]", "", str(c).lower())
+        if n == "storeinitial":
+            col_map[c] = "Store Initial"
+        elif n == "area":
+            col_map[c] = "Area"
+        elif n == "barcode":
+            col_map[c] = "Barcode"
+        elif n == "sku":
+            col_map[c] = "SKU"
+        elif n == "description":
+            col_map[c] = "Description"
+        elif n in ("kategory", "category"):
+            col_map[c] = "Category"
+        elif n == "artikel":
+            col_map[c] = "Artikel"
+        elif n == "qtyavailable":
+            col_map[c] = "Qty Available"
+        elif n == "qtyopen":
+            col_map[c] = "Qty Open"
+        elif n == "totalhmavailable":
+            col_map[c] = "Total HM Available"
+        elif n == "totalhjavailable":
+            col_map[c] = "Total HJ Available"
+        elif n == "waktutarik":
+            col_map[c] = "Waktu Tarik"
+
+    df_s = raw_df.rename(columns=col_map).copy()
+    for req in ("Store Initial", "Area", "Barcode", "Category", "Artikel"):
+        if req not in df_s.columns:
+            df_s[req] = ""
+        df_s[req] = df_s[req].fillna("").astype(str).str.strip()
+
+    df_s["Barcode"] = df_s["Barcode"].str.lstrip("'").str.strip()
+    df_s["Area"] = df_s["Area"].replace({"": "(blank)", "nan": "(blank)", "None": "(blank)"})
+
+    for num_c in ("Qty Available", "Qty Open", "Total HM Available", "Total HJ Available"):
+        if num_c not in df_s.columns:
+            df_s[num_c] = 0.0
+        else:
+            df_s[num_c] = pd.to_numeric(
+                df_s[num_c].astype(str).str.replace(",", "", regex=False),
+                errors="coerce",
+            ).fillna(0.0)
+
+    df_s["Qty Reserve"] = (df_s["Qty Available"] - df_s["Qty Open"]).round(2)
+    return df_s
+
+def _build_stock_summary_excel(summary_df, title_text, subtitle_text):
+    """Membuat file Excel Stock Summary Report mirip tampilan gambar."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Stock Summary"
+
+    navy_fill = PatternFill("solid", fgColor="1F4E78")
+    zebra_fill = PatternFill("solid", fgColor="F2F4F8")
+    total_fill = PatternFill("solid", fgColor="E9EDF4")
+    title_font = Font(bold=True, size=14, color="1F4E78")
+    sub_font = Font(italic=True, size=9, color="595959")
+    hdr_font = Font(bold=True, color="FFFFFF")
+    bold_font = Font(bold=True)
+    red_font = Font(bold=False, color="FF0000")
+    red_bold = Font(bold=True, color="FF0000")
+    thin = Side(style="thin", color="D9D9D9")
+    top_thin = Side(style="thin", color="1F4E78")
+    double_b = Side(style="double", color="1F4E78")
+
+    ws["A1"] = title_text
+    ws["A1"].font = title_font
+    ws["A2"] = subtitle_text
+    ws["A2"].font = sub_font
+
+    headers = [
+        "Store Initial",
+        "Area",
+        "Qty Reserve",
+        "Qty Open",
+        "Qty Available",
+        "Total HM Available",
+        "Total HJ Available",
+    ]
+    hdr_row = 4
+    for idx, h in enumerate(headers, start=1):
+        c = ws.cell(row=hdr_row, column=idx, value=h)
+        c.font = hdr_font
+        c.fill = navy_fill
+        c.alignment = Alignment(
+            horizontal="left" if idx <= 2 else "right",
+            vertical="center",
+        )
+
+    cur = hdr_row + 1
+    start_data = cur
+    for i, r in enumerate(summary_df.itertuples(index=False)):
+        fill_row = zebra_fill if i % 2 == 1 else PatternFill(fill_type=None)
+        vals = [
+            r[0],
+            r[1],
+            float(r[2]),
+            float(r[3]),
+            float(r[4]),
+            float(r[5]),
+            float(r[6]),
+        ]
+        for c_i, val in enumerate(vals, start=1):
+            cell = ws.cell(row=cur, column=c_i, value=val)
+            if fill_row.fill_type:
+                cell.fill = fill_row
+            cell.border = Border(bottom=thin)
+            if c_i == 1:
+                cell.font = bold_font
+            elif c_i == 3:
+                cell.number_format = "#,##0"
+                if val > 0:
+                    cell.font = red_font
+            elif c_i in (4, 5):
+                cell.number_format = "#,##0"
+                if c_i == 5:
+                    cell.font = bold_font
+            elif c_i in (6, 7):
+                cell.number_format = '"Rp "#,##0'
+                if c_i == 7:
+                    cell.font = bold_font
+        cur += 1
+
+    end_data = cur - 1
+    ws.cell(row=cur, column=1, value="Grand Total").font = bold_font
+    ws.cell(row=cur, column=2, value="")
+    for col_idx, col_let, num_fmt in [
+        (3, "C", "#,##0"),
+        (4, "D", "#,##0"),
+        (5, "E", "#,##0"),
+        (6, "F", '"Rp "#,##0'),
+        (7, "G", '"Rp "#,##0'),
+    ]:
+        c = ws.cell(
+            row=cur,
+            column=col_idx,
+            value=f"=SUM({col_let}{start_data}:{col_let}{end_data})" if end_data >= start_data else 0,
+        )
+        c.font = red_bold if col_idx == 3 and summary_df["Qty Reserve"].sum() > 0 else bold_font
+        c.number_format = num_fmt
+
+    for c_i in range(1, 8):
+        c = ws.cell(row=cur, column=c_i)
+        c.fill = total_fill
+        c.border = Border(top=top_thin, bottom=double_b)
+
+    for col_let, w in zip("ABCDEFG", (16, 18, 15, 14, 16, 22, 22)):
+        ws.column_dimensions[col_let].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+def render_stock_report_page():
+    """Halaman menu 'Stock Report Generator'."""
+    st.subheader("📦 Stock Report Generator")
+    st.caption(
+        "Upload file data stok (.zip atau .xlsx / .xls / .csv) untuk membuat Stock Summary Report per Store & Area."
+    )
+
+    up_stock = st.file_uploader(
+        "Upload File Stock (.zip / .xlsx / .xls / .csv)",
+        type=None,
+        key="stock_report_uploader",
+        help="Mendukung file .zip berisi .txt/.csv/.xlsx maupun file Excel/CSV langsung.",
+    )
+
+    if up_stock is not None:
+        sig = f"{up_stock.name}_{up_stock.size}"
+        if st.session_state.get("stock_rep_sig") != sig:
+            with st.spinner("Membaca & memproses data stok..."):
+                st.session_state["stock_rep_df"] = _load_stock_report_df(up_stock.getvalue(), up_stock.name)
+                st.session_state["stock_rep_sig"] = sig
+
+    df_stock = st.session_state.get("stock_rep_df")
+    if df_stock is None or df_stock.empty:
+        st.info("Silakan upload file `.zip` atau `.xlsx` data stok di atas untuk menampilkan laporan.")
+        return
+
+    col_f1, col_f2, col_f3 = st.columns([2, 1.5, 1.5])
+    with col_f1:
+        all_barcodes = sorted([b for b in df_stock["Barcode"].unique() if b])
+        sel_barcodes = st.multiselect(
+            "Filter Barcode (mis. LB003, LB003A)",
+            options=all_barcodes,
+            default=[],
+            key="sr_filter_barcode",
+        )
+    with col_f2:
+        all_cats = sorted([c for c in df_stock["Category"].unique() if c])
+        sel_cats = st.multiselect(
+            "Filter Category",
+            options=all_cats,
+            default=[],
+            key="sr_filter_cat",
+        )
+    with col_f3:
+        all_areas = sorted([a for a in df_stock["Area"].unique() if a])
+        sel_areas = st.multiselect(
+            "Filter Area",
+            options=all_areas,
+            default=[],
+            key="sr_filter_area",
+        )
+
+    filtered = df_stock.copy()
+    active_filters = []
+    if sel_barcodes:
+        filtered = filtered[filtered["Barcode"].isin(sel_barcodes)]
+        active_filters.extend(sel_barcodes)
+    if sel_cats:
+        filtered = filtered[filtered["Category"].isin(sel_cats)]
+        active_filters.extend(sel_cats)
+    if sel_areas:
+        filtered = filtered[filtered["Area"].isin(sel_areas)]
+        active_filters.extend(sel_areas)
+
+    if filtered.empty:
+        st.warning("Tidak ada data yang cocok dengan filter yang dipilih.")
+        return
+
+    grp = (
+        filtered.groupby(["Store Initial", "Area"], as_index=False)[
+            ["Qty Reserve", "Qty Open", "Qty Available", "Total HM Available", "Total HJ Available"]
+        ]
+        .sum()
+    )
+
+    grp["_area_sort"] = grp["Area"].apply(lambda x: (0, "") if x == "(blank)" else (1, x.upper()))
+    grp = grp.sort_values(["_area_sort", "Store Initial"]).drop(columns=["_area_sort"]).reset_index(drop=True)
+
+    custom_sub = (
+        f"SUMMARY {', '.join(sel_cats)}"
+        if sel_cats and not sel_barcodes
+        else ("SUMMARY FILTERED ITEMS" if active_filters else "ALL ITEMS")
+    )
+    report_title = f"STOCK SUMMARY REPORT - {custom_sub.upper()}"
+
+    gen_time = ""
+    if "Waktu Tarik" in filtered.columns and filtered["Waktu Tarik"].dropna().any():
+        gen_time = str(filtered["Waktu Tarik"].dropna().iloc[0]).strip()
+    if not gen_time:
+        gen_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    filter_label = ", ".join(active_filters) if active_filters else "Semua Data"
+    report_subtitle = f"Generated: {gen_time}  |  Active Filters: {filter_label}"
+
+    def _fmt_int(v):
+        return f"{float(v):,.0f}".replace(",", ".")
+
+    def _fmt_rp(v):
+        return f"Rp {float(v):,.0f}".replace(",", ".")
+
+    rows_html = []
+    for idx, r in grp.iterrows():
+        bg = "#F2F4F8" if idx % 2 == 1 else "#FFFFFF"
+        res_v = float(r["Qty Reserve"])
+        res_color = "#FF0000" if res_v > 0 else "#111111"
+        rows_html.append(
+            f'<tr style="background:{bg};border-bottom:1px solid #E5E7EB;">'
+            f'<td style="padding:5px 8px;font-weight:700;color:#111111;">{r["Store Initial"]}</td>'
+            f'<td style="padding:5px 8px;color:#374151;">{r["Area"]}</td>'
+            f'<td style="padding:5px 8px;text-align:right;color:{res_color};">{_fmt_int(res_v)}</td>'
+            f'<td style="padding:5px 8px;text-align:right;color:#111111;">{_fmt_int(r["Qty Open"])}</td>'
+            f'<td style="padding:5px 8px;text-align:right;font-weight:700;color:#111111;">{_fmt_int(r["Qty Available"])}</td>'
+            f'<td style="padding:5px 8px;text-align:right;color:#111111;">{_fmt_rp(r["Total HM Available"])}</td>'
+            f'<td style="padding:5px 8px;text-align:right;font-weight:700;color:#111111;">{_fmt_rp(r["Total HJ Available"])}</td>'
+            f"</tr>"
+        )
+
+    gt_res = float(grp["Qty Reserve"].sum())
+    gt_res_color = "#FF0000" if gt_res > 0 else "#111111"
+    gt_row = (
+        '<tr style="background:#E9EDF4;border-top:2px solid #1F4E78;border-bottom:3px double #1F4E78;font-weight:700;">'
+        '<td style="padding:6px 8px;color:#111111;">Grand Total</td>'
+        '<td style="padding:6px 8px;"></td>'
+        f'<td style="padding:6px 8px;text-align:right;color:{gt_res_color};">{_fmt_int(gt_res)}</td>'
+        f'<td style="padding:6px 8px;text-align:right;color:#111111;">{_fmt_int(grp["Qty Open"].sum())}</td>'
+        f'<td style="padding:6px 8px;text-align:right;color:#111111;">{_fmt_int(grp["Qty Available"].sum())}</td>'
+        f'<td style="padding:6px 8px;text-align:right;color:#111111;">{_fmt_rp(grp["Total HM Available"].sum())}</td>'
+        f'<td style="padding:6px 8px;text-align:right;color:#111111;">{_fmt_rp(grp["Total HJ Available"].sum())}</td>'
+        "</tr>"
+    )
+
+    html_block = (
+        '<div style="background:#FFFFFF;padding:14px;border-radius:8px;border:1px solid #D1D5DB;overflow-x:auto;">'
+        f'<div style="font-size:18px;font-weight:800;color:#1F4E78;margin-bottom:2px;">{report_title}</div>'
+        f'<div style="font-size:12px;font-style:italic;color:#6B7280;margin-bottom:10px;">{report_subtitle}</div>'
+        '<table style="width:100%;border-collapse:collapse;font-size:13px;font-family:Calibri,Arial,sans-serif;">'
+        '<thead><tr style="background:#1F4E78;color:#FFFFFF;">'
+        '<th style="padding:7px 8px;text-align:left;">Store Initial</th>'
+        '<th style="padding:7px 8px;text-align:left;">Area</th>'
+        '<th style="padding:7px 8px;text-align:right;">Qty Reserve</th>'
+        '<th style="padding:7px 8px;text-align:right;">Qty Open</th>'
+        '<th style="padding:7px 8px;text-align:right;">Qty Available</th>'
+        '<th style="padding:7px 8px;text-align:right;">Total HM Available</th>'
+        '<th style="padding:7px 8px;text-align:right;">Total HJ Available</th>'
+        "</tr></thead>"
+        f"<tbody>{''.join(rows_html)}{gt_row}</tbody>"
+        "</table></div>"
+    )
+    st.markdown(html_block, unsafe_allow_html=True)
+
+    st.write("")
+    excel_out = _build_stock_summary_excel(grp, report_title, report_subtitle)
+    st.download_button(
+        "⬇️ Download Stock Summary Report (.xlsx)",
+        data=excel_out,
+        file_name=f"STOCK_SUMMARY_REPORT_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        use_container_width=True,
+        key="sr_download_excel",
+    )
+
+# ---- STOCK REPORT GENERATOR: SELESAI ----
 
 # ============================================================
 # MENU: KONSOLIDASI EXCEL (halaman terpisah dari Analisa SO)
@@ -9635,6 +10089,12 @@ if st.session_state.get("app_menu") == "🧮 Konsolidasi Excel":
 
     st.stop()
 
+if st.session_state.get("app_menu") == "📦 Stock Report Generator":
+    _render_app_header()
+
+    render_stock_report_page()
+
+    st.stop()
 
 # ============================================================
 # SIDEBAR
