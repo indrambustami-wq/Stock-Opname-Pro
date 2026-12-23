@@ -1407,7 +1407,7 @@ def load_prev_so_remarks(file_bytes, filename):
 def load_sku_master_zip(zip_bytes):
     """
     Membaca file .zip Master Data (.txt / .csv / .xlsx / .xls),
-    membersihkan tanda petik pada Barcode ('21719 -> 21719),
+    membersihkan tanda petik pada Barcode ('226054 -> 226054),
     dan mengembalikan:
       - sku_map: {BARCODE_UPPER: SKU}
       - meta_map: {BARCODE_UPPER: {"sku": ..., "artikel": ..., "desc": ..., "cat": ..., "hj": float}}
@@ -1419,9 +1419,15 @@ def load_sku_master_zip(zip_bytes):
         if raw_df is None or raw_df.empty:
             return
         cols_norm = {c: re.sub(r"[^a-z0-9]", "", str(c).lower()) for c in raw_df.columns}
-        barcode_col = next((c for c, n in cols_norm.items() if n in ("barcode", "kode", "kodebarang", "nobarcode")), None)
-        sku_col = next((c for c, n in cols_norm.items() if n in ("sku", "skucode", "kodesku", "skuname")), None)
-        art_col = next((c for c, n in cols_norm.items() if n == "artikel"), None)
+        barcode_col = next(
+            (c for c, n in cols_norm.items() if n in ("barcode", "kode", "kodebarang", "nobarcode")),
+            None,
+        )
+        sku_col = next(
+            (c for c, n in cols_norm.items() if n in ("sku", "skucode", "kodesku", "skuname")),
+            None,
+        )
+        art_col = next((c for c, n in cols_norm.items() if n in ("artikel", "article")), None)
         desc_col = next((c for c, n in cols_norm.items() if n in ("description", "desc", "deskripsi")), None)
         cat_col = next((c for c, n in cols_norm.items() if n in ("kategory", "category", "golongan")), None)
         hj_col = next((c for c, n in cols_norm.items() if n in ("hj", "price", "hargajual")), None)
@@ -1429,7 +1435,7 @@ def load_sku_master_zip(zip_bytes):
         if not barcode_col or not sku_col:
             return
 
-        use_cols = [c for c in (barcode_col, sku_col, art_col, desc_col, cat_col, hj_col) if c]
+        use_cols = list(dict.fromkeys([c for c in (barcode_col, sku_col, art_col, desc_col, cat_col, hj_col) if c]))
         sub = raw_df[use_cols].dropna(subset=[barcode_col])
 
         for row in sub.itertuples(index=False):
@@ -1444,19 +1450,20 @@ def load_sku_master_zip(zip_bytes):
             if s_val and s_val.lower() != "nan":
                 sku_map[b_key] = s_val
 
-            # Simpan metadata lengkap (prioritaskan baris yang Description != BLANK / Price > 0)
             art_val = "" if not art_col or pd.isna(row_dict.get(art_col)) else str(row_dict[art_col]).strip()
             desc_val = "" if not desc_col or pd.isna(row_dict.get(desc_col)) else str(row_dict[desc_col]).strip()
             cat_val = "" if not cat_col or pd.isna(row_dict.get(cat_col)) else str(row_dict[cat_col]).strip()
             hj_val = parse_number(row_dict.get(hj_col)) if hj_col else 0.0
 
-            # Prioritaskan potongan SKU sebelum tanda titik pertama (.)
-         # Contoh: "8G19-TSS4-002.SPL560.Black.M" -> "8G19-TSS4-002"
             if "." in s_val and s_val.lower() != "nan":
                 art_val = s_val.split(".", 1)[0].strip()
 
             existing = meta_map.get(b_key)
-            if existing is None or (existing.get("desc", "").upper() in ("", "BLANK") and desc_val.upper() not in ("", "BLANK")) or (existing.get("hj", 0) == 0 and hj_val > 0):
+            if (
+                existing is None
+                or (existing.get("desc", "").upper() in ("", "BLANK") and desc_val.upper() not in ("", "BLANK"))
+                or (existing.get("hj", 0) == 0 and hj_val > 0)
+            ):
                 meta_map[b_key] = {
                     "sku": s_val if s_val.lower() != "nan" else (existing.get("sku", "") if existing else ""),
                     "artikel": art_val or (existing.get("artikel", "") if existing else ""),
@@ -1476,8 +1483,9 @@ def load_sku_master_zip(zip_bytes):
             member_bytes = zf.read(member)
             try:
                 if ext in (".txt", ".csv"):
-                    first_line = member_bytes[:4096].decode("utf-8-sig", errors="ignore").splitlines()[0]
-                    sep = "\t" if "\t" in first_line else (";" if ";" in first_line else ("|" if "|" in first_line else ","))
+                    first_line = member_bytes[:8192].decode("utf-8-sig", errors="ignore").splitlines()[0]
+                    candidates = ["\t", "`", ";", "|", ","]
+                    sep = max(candidates, key=lambda s: first_line.count(s))
 
                     for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
                         try:
@@ -1490,7 +1498,8 @@ def load_sku_master_zip(zip_bytes):
                                 on_bad_lines="skip",
                             ):
                                 _extract_from_df(chunk)
-                            break
+                            if sku_map:
+                                break
                         except Exception:
                             continue
                 else:
@@ -9704,15 +9713,16 @@ def _load_stock_report_df(file_bytes, filename):
     """Membaca file .zip (.txt/.csv/.xlsx) atau .xlsx/.xls/.csv untuk Stock Summary Report."""
     ext = os.path.splitext(filename)[1].lower()
     use_cols_norm = {
-        "storeinitial", "area", "barcode", "sku", "description",
+        "storeinitial", "storename", "area", "barcode", "sku", "description",
         "kategory", "category", "artikel", "qtyavailable", "qtyopen",
         "totalhmavailable", "totalhjavailable", "waktutarik",
     }
 
     def _read_tabular_bytes(raw_b, inner_ext):
         if inner_ext in (".txt", ".csv"):
-            first_line = raw_b[:4096].decode("utf-8-sig", errors="ignore").splitlines()[0]
-            sep = "\t" if "\t" in first_line else (";" if ";" in first_line else ("|" if "|" in first_line else ","))
+            first_line = raw_b[:8192].decode("utf-8-sig", errors="ignore").splitlines()[0]
+            candidates = ["\t", "`", ";", "|", ","]
+            sep = max(candidates, key=lambda s: first_line.count(s))
             for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
                 try:
                     return pd.read_csv(
@@ -9752,6 +9762,8 @@ def _load_stock_report_df(file_bytes, filename):
         n = re.sub(r"[^a-z0-9]", "", str(c).lower())
         if n == "storeinitial":
             col_map[c] = "Store Initial"
+        elif n == "storename":
+            col_map[c] = "Store Name"
         elif n == "area":
             col_map[c] = "Area"
         elif n == "barcode":
@@ -9776,10 +9788,14 @@ def _load_stock_report_df(file_bytes, filename):
             col_map[c] = "Waktu Tarik"
 
     df_s = raw_df.rename(columns=col_map).copy()
-    for req in ("Store Initial", "Area", "Barcode", "Category", "Artikel"):
+    for req in ("Store Initial", "Store Name", "Area", "Barcode", "Category", "Artikel"):
         if req not in df_s.columns:
             df_s[req] = ""
         df_s[req] = df_s[req].fillna("").astype(str).str.strip()
+
+    # Jika Store Initial kosong (mis. file master Gaudi), isi otomatis dari Store Name
+    empty_init_mask = df_s["Store Initial"].isin(["", "nan", "None"])
+    df_s.loc[empty_init_mask, "Store Initial"] = df_s.loc[empty_init_mask, "Store Name"]
 
     df_s["Barcode"] = df_s["Barcode"].str.lstrip("'").str.strip()
     df_s["Area"] = df_s["Area"].replace({"": "(blank)", "nan": "(blank)", "None": "(blank)"})
@@ -10511,9 +10527,18 @@ try:
     )
 
     # Cocokkan Barcode dengan Master SKU dari file ZIP
+    # (cocokkan persis maupun tanpa angka 0 di depan: 000000226054 <-> 226054)
     if _sku_master_map:
+        _norm_master = {}
+        for _mk, _mv in _sku_master_map.items():
+            _norm_master[_mk] = _mv
+            _stripped = _mk.lstrip("0")
+            if _stripped and _stripped not in _norm_master:
+                _norm_master[_stripped] = _mv
+
         clean_barcode_key = df["Barcode"].str.strip().str.lstrip("'").str.strip().str.upper()
-        mapped_sku = clean_barcode_key.map(_sku_master_map)
+        mapped_sku = clean_barcode_key.map(_norm_master)
+        mapped_sku = mapped_sku.fillna(clean_barcode_key.str.lstrip("0").map(_norm_master))
         df["SKU"] = mapped_sku.fillna(df["SKU"])
 
     # Cocokkan Remark dari SO sebelumnya (jika di-upload)
@@ -10525,10 +10550,11 @@ try:
         df["Feedback"] = ""
 
     # Isi Lokasi Scan dari hasil konsolidasi Excel (format: "RAK / KET (QTY)")
+    # Mendukung pencocokan persis maupun tanpa nol di depan (000000232407 <-> 232407)
     _consol_records = (st.session_state.get("consol_result") or {}).get("records") or []
     if _consol_records:
         _loc_qty = {}
-        for _b, _q, _ket, _sh, _fl, in _consol_records:
+        for _b, _q, _ket, _sh, _fl in _consol_records:
             _b_key = str(_b).strip().lstrip("'").strip().upper()
             _k_label = str(_ket or _sh or "").strip()
             if not _b_key or not _k_label:
@@ -10536,12 +10562,18 @@ try:
             _bucket = _loc_qty.setdefault(_b_key, {})
             _bucket[_k_label] = _bucket.get(_k_label, 0) + consol_number(_q)
 
-        _loc_map = {
-            _bk: ", ".join(f"{_k} ({consol_number(_v)})" for _k, _v in _kv.items())
-            for _bk, _kv in _loc_qty.items()
-        }
+        _loc_map = {}
+        for _bk, _kv in _loc_qty.items():
+            _formatted_loc = ", ".join(f"{_k} ({consol_number(_v)})" for _k, _v in _kv.items())
+            _loc_map[_bk] = _formatted_loc
+            _stripped_bk = _bk.lstrip("0")
+            if _stripped_bk and _stripped_bk not in _loc_map:
+                _loc_map[_stripped_bk] = _formatted_loc
+
         _clean_bc = df["Barcode"].str.strip().str.lstrip("'").str.strip().str.upper()
-        df["Lokasi Scan"] = _clean_bc.map(_loc_map).fillna("#N/A")
+        _mapped_loc = _clean_bc.map(_loc_map)
+        _mapped_loc = _mapped_loc.fillna(_clean_bc.str.lstrip("0").map(_loc_map))
+        df["Lokasi Scan"] = _mapped_loc.fillna("#N/A")
     else:
         df["Lokasi Scan"] = "#N/A"
 
